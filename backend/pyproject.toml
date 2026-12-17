@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "celular-mic"
+version = "0.2.0"
+description = "Microfone virtual seguro via WebRTC no navegador para Linux (FastAPI + PipeWire)"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "aiortc>=1.9.0",
+    "qrcode>=7.4",
+    "sounddevice>=0.5.0; sys_platform == 'win32'",
+]
+
+[project.scripts]
+celular-mic = "celular_mic.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["src"]

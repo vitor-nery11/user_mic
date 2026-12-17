@@ -1,0 +1,20 @@
+services:
+  celular-mic:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: celular-mic
+    # network_mode: host permite que o WebRTC anuncie o IP real da LAN
+    # e que o Painel do PC fique acessível em https://127.0.0.1:8443/pc
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - XDG_RUNTIME_DIR=/run/user/1000
+      - PULSE_SERVER=unix:/run/user/1000/pulse/native
+      - PIPEWIRE_RUNTIME_DIR=/run/user/1000
+      - CELULAR_MIC_LOG_DIR=/app/data/logs
+    volumes:
+      - /run/user/${HOST_UID:-1000}/pulse:/run/user/1000/pulse
+      - /run/user/${HOST_UID:-1000}/pipewire-0:/run/user/1000/pipewire-0
+      - ./data/certs:/root/.local/share/celular-mic/certs
+      - ./data/logs:/app/data/logs
