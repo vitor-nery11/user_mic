@@ -90,3 +90,98 @@ async def test_windows_audio_repository_missing_vbcable_raises() -> None:
     repo = WindowsAudioRepository(sounddevice_module=fake_sd)
     with pytest.raises(WindowsAudioError):
         await repo.start()
+
+
+class FakeLoopbackStream:
+    def __init__(self, callback) -> None:
+        self.callback = callback
+        self.started = False
+        self.closed = False
+
+    def start_stream(self) -> None:
+        self.started = True
+
+    def stop_stream(self) -> None:
+        self.started = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakePyAudioInstance:
+    def __init__(self, devices: list[dict], default_out_idx: int) -> None:
+        self._devices = devices
+        self._default_out_idx = default_out_idx
+        self.terminated = False
+        self.streams: list[FakeLoopbackStream] = []
+
+    def get_host_api_info_by_type(self, _api_type: int) -> dict:
+        return {"defaultOutputDevice": self._default_out_idx}
+
+    def get_device_info_by_index(self, idx: int) -> dict:
+        return self._devices[idx]
+
+    def get_loopback_device_info_generator(self):
+        return (d for d in self._devices if d.get("isLoopbackDevice"))
+
+    def open(self, **kwargs) -> FakeLoopbackStream:
+        stream = FakeLoopbackStream(kwargs["stream_callback"])
+        self.streams.append(stream)
+        return stream
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+class FakePyAudioModule:
+    paWASAPI = 13
+    paInt16 = 8
+    paContinue = 0
+
+    def __init__(self, devices: list[dict], default_out_idx: int) -> None:
+        self.instance = FakePyAudioInstance(devices, default_out_idx)
+
+    def PyAudio(self) -> FakePyAudioInstance:
+        return self.instance
+
+
+async def test_windows_audio_repository_wasapi_loopback_avoids_vbcable_feedback() -> None:
+    fake_sd = FakeSoundDevice(
+        [
+            {"name": "CABLE Input (VB-Audio Virtual Cable)", "max_output_channels": 2, "max_input_channels": 0},
+        ]
+    )
+    pa_devices = [
+        {"index": 0, "name": "CABLE Input (VB-Audio Virtual Cable)", "isLoopbackDevice": False},
+        {
+            "index": 1,
+            "name": "CABLE Input (VB-Audio Virtual Cable) [Loopback]",
+            "isLoopbackDevice": True,
+            "defaultSampleRate": 48000.0,
+            "maxInputChannels": 2,
+        },
+        {
+            "index": 2,
+            "name": "1 - LED MONITOR (AMD High Definition Audio Device) [Loopback]",
+            "isLoopbackDevice": True,
+            "defaultSampleRate": 48000.0,
+            "maxInputChannels": 2,
+        },
+    ]
+    fake_pa = FakePyAudioModule(pa_devices, default_out_idx=0)
+    repo = WindowsAudioRepository(sounddevice_module=fake_sd, pyaudio_module=fake_pa)
+
+    await repo.start()
+    assert repo.is_started is True
+    assert len(fake_pa.instance.streams) == 1
+
+    # Sem áudio tocando: retorna silêncio imediatamente sem bloquear
+    assert await repo.read_speaker_pcm(8) == b"\x00" * 8
+
+    # Simula chegada de áudio pelo callback do WASAPI loopback
+    fake_pa.instance.streams[0].callback(b"\x11\x22" * 4, 2, None, 0)
+    assert await repo.read_speaker_pcm(8) == b"\x11\x22" * 4
+
+    await repo.stop()
+    assert fake_pa.instance.streams[0].closed is True
+    assert fake_pa.instance.terminated is True

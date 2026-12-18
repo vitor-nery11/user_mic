@@ -5,6 +5,7 @@ import contextlib
 import logging
 import os
 import platform
+import threading
 from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
@@ -234,7 +235,7 @@ class PipeWireAudioRepository:
 
 
 class WindowsAudioRepository:
-    """Repositório de áudio para Windows usando sounddevice + driver virtual (ex.: VB-Cable)."""
+    """Repositório de áudio para Windows usando sounddevice (VB-Cable) e WASAPI loopback (PyAudioWPatch)."""
 
     def __init__(
         self,
@@ -243,16 +244,27 @@ class WindowsAudioRepository:
         mic_device_hint: str | None = None,
         speaker_device_hint: str | None = None,
         sounddevice_module: Any | None = None,
+        pyaudio_module: Any | None = None,
     ) -> None:
         self._sample_rate = sample_rate
         self._channels = channels
         self._mic_device_hint = mic_device_hint or os.environ.get("CELULAR_MIC_DEVICE", "CABLE Input")
-        self._speaker_device_hint = speaker_device_hint or os.environ.get(
-            "CELULAR_SPEAKER_DEVICE", "Stereo Mix"
-        )
+        env_speaker = os.environ.get("CELULAR_SPEAKER_DEVICE")
+        self._explicit_speaker_hint = speaker_device_hint if speaker_device_hint is not None else env_speaker
+        self._speaker_device_hint = self._explicit_speaker_hint or "Stereo Mix"
         self._sd = sounddevice_module
+        self._sd_injected = sounddevice_module is not None
+        self._pyaudio_mod = pyaudio_module
         self._out_stream: Any | None = None
         self._in_stream: Any | None = None
+        self._pa: Any | None = None
+        self._loopback_stream: Any | None = None
+        self._loopback_resampler: Any | None = None
+        self._loopback_rate: int = sample_rate
+        self._loopback_channels: int = channels
+        self._loopback_lock = threading.Lock()
+        self._loopback_buffer = bytearray()
+        self._max_loopback_bytes = sample_rate * channels * 2 // 10  # ~100ms máx em buffer
         self._write_lock = asyncio.Lock()
         self._read_lock = asyncio.Lock()
         self._started = False
@@ -273,6 +285,19 @@ class WindowsAudioRepository:
         self._sd = sd
         return sd
 
+    def _get_pyaudio_module(self) -> Any | None:
+        if self._pyaudio_mod is not None:
+            return self._pyaudio_mod
+        # Em testes que injetam FakeSoundDevice sem pyaudio_module, mantém isolamento.
+        if self._sd_injected:
+            return None
+        try:
+            import pyaudiowpatch as pyaudio
+        except ImportError:
+            return None
+        self._pyaudio_mod = pyaudio
+        return pyaudio
+
     def _find_device_index(self, sd: Any, hint: str, kind: str) -> int | None:
         devices = sd.query_devices()
         channel_key = "max_output_channels" if kind == "output" else "max_input_channels"
@@ -282,6 +307,126 @@ class WindowsAudioRepository:
             if dev.get(channel_key, 0) > 0 and hint_lower in name.lower():
                 return idx
         return None
+
+    def _select_loopback_device(self, pa: Any, pyaudio_mod: Any, hint: str | None) -> dict[str, Any] | None:
+        loopbacks = list(pa.get_loopback_device_info_generator())
+        if not loopbacks:
+            return None
+
+        if hint:
+            hint_lower = hint.lower()
+            for dev in loopbacks:
+                if hint_lower in str(dev.get("name", "")).lower():
+                    return dev
+            return None
+
+        wasapi_info = pa.get_host_api_info_by_type(pyaudio_mod.paWASAPI)
+        default_out = pa.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
+        default_name = str(default_out.get("name", ""))
+
+        # Evita realimentar o próprio áudio do microfone virtual (CABLE Input) no celular.
+        if self._mic_device_hint.lower() in default_name.lower():
+            non_cable = [
+                dev for dev in loopbacks if "cable" not in str(dev.get("name", "")).lower()
+            ]
+            if non_cable:
+                logger.warning(
+                    "Saída padrão do Windows está em '%s' (cabo virtual); usando loopback '%s'.",
+                    default_name,
+                    non_cable[0].get("name"),
+                )
+                return non_cable[0]
+
+        for dev in loopbacks:
+            if default_name.lower() in str(dev.get("name", "")).lower():
+                return dev
+        return loopbacks[0]
+
+    def _convert_loopback_pcm(self, in_data: bytes) -> bytes:
+        if (
+            self._loopback_rate == self._sample_rate
+            and self._loopback_channels == self._channels
+        ):
+            return in_data
+
+        if self._loopback_resampler is None:
+            from av import AudioResampler
+
+            self._loopback_resampler = AudioResampler(
+                format="s16",
+                layout="stereo" if self._channels == 2 else "mono",
+                rate=self._sample_rate,
+            )
+
+        from av import AudioFrame
+
+        src_layout = "stereo" if self._loopback_channels == 2 else "mono"
+        samples = len(in_data) // (self._loopback_channels * 2)
+        if samples <= 0:
+            return b""
+        frame = AudioFrame(format="s16", layout=src_layout, samples=samples)
+        frame.planes[0].update(in_data[: samples * self._loopback_channels * 2])
+        frame.sample_rate = self._loopback_rate
+        chunks = [res.to_ndarray().tobytes() for res in self._loopback_resampler.resample(frame)]
+        return b"".join(chunks)
+
+    def _start_wasapi_loopback(self, hint: str | None) -> bool:
+        pyaudio_mod = self._get_pyaudio_module()
+        if pyaudio_mod is None:
+            return False
+
+        pa = None
+        try:
+            pa = pyaudio_mod.PyAudio()
+            target = self._select_loopback_device(pa, pyaudio_mod, hint)
+            if target is None:
+                pa.terminate()
+                return False
+
+            src_rate = int(target.get("defaultSampleRate", self._sample_rate))
+            src_channels = max(1, min(2, int(target.get("maxInputChannels", self._channels))))
+            self._loopback_rate = src_rate
+            self._loopback_channels = src_channels
+            self._loopback_resampler = None
+            frames_per_buffer = max(256, src_rate // 50)
+            pa_continue = pyaudio_mod.paContinue
+
+            def _callback(in_data: bytes, _frame_count: int, _time_info: Any, _status: int) -> tuple[None, int]:
+                if in_data:
+                    converted = self._convert_loopback_pcm(in_data)
+                    if converted:
+                        with self._loopback_lock:
+                            self._loopback_buffer.extend(converted)
+                            if len(self._loopback_buffer) > self._max_loopback_bytes:
+                                excess = len(self._loopback_buffer) - self._max_loopback_bytes
+                                del self._loopback_buffer[:excess]
+                return (None, pa_continue)
+
+            stream = pa.open(
+                format=pyaudio_mod.paInt16,
+                channels=src_channels,
+                rate=src_rate,
+                input=True,
+                input_device_index=int(target["index"]),
+                frames_per_buffer=frames_per_buffer,
+                stream_callback=_callback,
+            )
+            stream.start_stream()
+            self._pa = pa
+            self._loopback_stream = stream
+            logger.info(
+                "Captura de áudio do PC ativada via WASAPI Loopback: '%s' (%d Hz, %d ch).",
+                target.get("name"),
+                src_rate,
+                src_channels,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Falha ao iniciar WASAPI Loopback (%s); tentando fallback.", exc)
+            if pa is not None:
+                with contextlib.suppress(Exception):
+                    pa.terminate()
+            return False
 
     async def start(self) -> None:
         if self._started:
@@ -303,18 +448,39 @@ class WindowsAudioRepository:
         )
         self._out_stream.start()
 
-        speaker_idx = self._find_device_index(sd, self._speaker_device_hint, "input")
-        if speaker_idx is not None:
-            self._in_stream = sd.RawInputStream(
-                device=speaker_idx,
-                samplerate=self._sample_rate,
-                channels=self._channels,
-                dtype="int16",
-                blocksize=960,
-            )
-            self._in_stream.start()
-            logger.info("Captura de áudio do PC ativada no dispositivo índice %s.", speaker_idx)
+        speaker_ready = False
+        if self._explicit_speaker_hint:
+            speaker_idx = self._find_device_index(sd, self._explicit_speaker_hint, "input")
+            if speaker_idx is not None:
+                self._in_stream = sd.RawInputStream(
+                    device=speaker_idx,
+                    samplerate=self._sample_rate,
+                    channels=self._channels,
+                    dtype="int16",
+                    blocksize=960,
+                )
+                self._in_stream.start()
+                speaker_ready = True
+                logger.info("Captura de áudio do PC ativada no dispositivo índice %s.", speaker_idx)
+            else:
+                speaker_ready = self._start_wasapi_loopback(self._explicit_speaker_hint)
         else:
+            speaker_ready = self._start_wasapi_loopback(None)
+            if not speaker_ready:
+                speaker_idx = self._find_device_index(sd, self._speaker_device_hint, "input")
+                if speaker_idx is not None:
+                    self._in_stream = sd.RawInputStream(
+                        device=speaker_idx,
+                        samplerate=self._sample_rate,
+                        channels=self._channels,
+                        dtype="int16",
+                        blocksize=960,
+                    )
+                    self._in_stream.start()
+                    speaker_ready = True
+                    logger.info("Captura de áudio do PC ativada no dispositivo índice %s.", speaker_idx)
+
+        if not speaker_ready:
             logger.warning(
                 "Dispositivo de captura '%s' não encontrado; apenas o microfone virtual ficará ativo.",
                 self._speaker_device_hint,
@@ -330,7 +496,22 @@ class WindowsAudioRepository:
             await asyncio.to_thread(self._out_stream.write, pcm_bytes)
 
     async def read_speaker_pcm(self, num_bytes: int = 3840) -> bytes:
-        if not self._started or self._in_stream is None:
+        if not self._started:
+            return b"\x00" * num_bytes
+
+        if self._loopback_stream is not None:
+            with self._loopback_lock:
+                if len(self._loopback_buffer) >= num_bytes:
+                    chunk = bytes(self._loopback_buffer[:num_bytes])
+                    del self._loopback_buffer[:num_bytes]
+                    return chunk
+                if self._loopback_buffer:
+                    chunk = bytes(self._loopback_buffer)
+                    self._loopback_buffer.clear()
+                    return chunk + b"\x00" * (num_bytes - len(chunk))
+            return b"\x00" * num_bytes
+
+        if self._in_stream is None:
             return b"\x00" * num_bytes
         frames = num_bytes // (self._channels * 2)
         async with self._read_lock:
@@ -350,6 +531,24 @@ class WindowsAudioRepository:
                     stream.stop()
                 with contextlib.suppress(Exception):
                     stream.close()
+
+        if self._loopback_stream is not None:
+            stream = self._loopback_stream
+            self._loopback_stream = None
+            with contextlib.suppress(Exception):
+                stream.stop_stream()
+            with contextlib.suppress(Exception):
+                stream.close()
+
+        if self._pa is not None:
+            pa = self._pa
+            self._pa = None
+            with contextlib.suppress(Exception):
+                pa.terminate()
+
+        with self._loopback_lock:
+            self._loopback_buffer.clear()
+        self._loopback_resampler = None
         logger.info("Streams de áudio Windows encerrados.")
 
 
