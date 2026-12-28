@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from celular_mic.core.logging_config import read_recent_logs
-from celular_mic.models.session import MuteRequest
+from celular_mic.models.session import MuteRequest, NoiseReductionRequest
 from celular_mic.services.mic_service import MicService
 
 
@@ -60,6 +63,15 @@ def create_pc_api_router(
         snapshot = mic_service.get_pc_snapshot(lan_ip, port, tls_fingerprint)
         return JSONResponse(snapshot.model_dump())
 
+    @router.post("/noise-reduction")
+    async def post_noise_reduction(request: Request, body: NoiseReductionRequest):
+        auth = _auth_pc(request, require_origin=True)
+        if not auth.allowed:
+            return PlainTextResponse(auth.reason, status_code=auth.status_code)
+        await mic_service.set_noise_reduction_by_pc(body.enabled)
+        snapshot = mic_service.get_pc_snapshot(lan_ip, port, tls_fingerprint)
+        return JSONResponse(snapshot.model_dump())
+
     @router.post("/disconnect")
     async def post_disconnect(request: Request):
         auth = _auth_pc(request, require_origin=True)
@@ -98,7 +110,19 @@ def create_pc_api_router(
             snapshot = mic_service.get_pc_snapshot(lan_ip, port, tls_fingerprint)
             await websocket.send_json(snapshot.model_dump())
 
+        async def stream_levels() -> None:
+            last_sent: tuple[float, float] = (-1.0, -1.0)
+            while True:
+                await asyncio.sleep(0.07)
+                levels = mic_service.get_audio_levels()
+                if levels != last_sent:
+                    last_sent = levels
+                    await websocket.send_json(
+                        {"type": "levels", "micLevel": levels[0], "speakerLevel": levels[1]}
+                    )
+
         mic_service.subscribe(push_snapshot)
+        level_task = asyncio.create_task(stream_levels())
         try:
             await push_snapshot()
             while True:
@@ -106,6 +130,9 @@ def create_pc_api_router(
         except WebSocketDisconnect:
             pass
         finally:
+            level_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await level_task
             mic_service.unsubscribe(push_snapshot)
 
     return router

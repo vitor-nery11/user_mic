@@ -121,6 +121,7 @@ async def test_mute_blocks_pcm_and_stop_cleans_up(service_env) -> None:
     assert client is not None
 
     peer = peers[0]
+    await service.set_noise_reduction_by_pc(False)
     await peer.on_pcm(b"\x01\x02")
     assert audio_repo.written == [b"\x01\x02"]
 

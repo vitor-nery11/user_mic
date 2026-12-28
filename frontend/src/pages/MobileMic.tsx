@@ -2,6 +2,47 @@ import { useEffect, useRef, useState } from "react";
 
 type ConnectionState = "idle" | "connecting" | "connected" | "muted" | "error";
 
+function MicIcon({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+      <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+      <line x1="12" x2="12" y1="19" y2="22" />
+    </svg>
+  );
+}
+
+function WaveIcon({ size = 28 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2 10v3" />
+      <path d="M6 6v11" />
+      <path d="M10 3v18" />
+      <path d="M14 8v7" />
+      <path d="M18 5v13" />
+      <path d="M22 10v3" />
+    </svg>
+  );
+}
+
+function SpeakerIcon({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+      <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+    </svg>
+  );
+}
+
+function PowerIcon({ size = 18 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+      <line x1="12" x2="12" y1="2" y2="12" />
+    </svg>
+  );
+}
+
 export function MobileMic() {
   const [state, setState] = useState<ConnectionState>("idle");
   const [message, setMessage] = useState("Pronto para conectar");
@@ -226,79 +267,219 @@ export function MobileMic() {
     }
   }
 
-  const badgeClass =
-    state === "connected"
-      ? "badge ok"
-      : state === "muted"
-      ? "badge muted"
-      : state === "error"
-      ? "badge err"
-      : "badge";
-
   const isActive = state === "connected" || state === "muted";
+  const isBusy = isActive || state === "connecting";
+
+  const pillClass =
+    state === "connected"
+      ? "status-pill ok"
+      : state === "muted"
+      ? "status-pill muted"
+      : state === "error"
+      ? "status-pill err"
+      : state === "connecting"
+      ? "status-pill connecting"
+      : "status-pill";
+
+  const pillText =
+    state === "connected"
+      ? "Conectado"
+      : state === "muted"
+      ? "Mutado"
+      : state === "error"
+      ? "Erro"
+      : state === "connecting"
+      ? "Conectando"
+      : "Pronto";
+
+  const heroRingClass =
+    state === "connected"
+      ? "hero-ring active"
+      : state === "muted"
+      ? "hero-ring muted"
+      : state === "error"
+      ? "hero-ring error"
+      : "hero-ring";
+
+  const heroTitle =
+    state === "connected"
+      ? "Transmissão ativa"
+      : state === "muted"
+      ? "Microfone mutado"
+      : state === "connecting"
+      ? "Conectando..."
+      : state === "error"
+      ? "Falha na conexão"
+      : "Pronto para conectar";
 
   return (
-    <main className="card">
-      <h1>🎙️ Celular Mic</h1>
-      <p className="subtitle">Áudio bidirecional seguro via Wi-Fi (WebRTC + TLS)</p>
+    <main className="mobile-shell">
+      <header className="mobile-header">
+        <div className="mobile-brand">
+          <div className="brand-mark sm">
+            <MicIcon size={17} />
+          </div>
+          <h1>Celular Mic</h1>
+        </div>
+        <span className={pillClass}>
+          <span className="status-dot" />
+          {pillText}
+        </span>
+      </header>
 
-      <div className={badgeClass}>{message}</div>
-      {wakeLockActive && (
-        <p className="subtitle" style={{ marginTop: "-10px", marginBottom: "14px" }}>
-          🔒 Tela mantida ativa durante a conexão
-        </p>
-      )}
+      <section className="mobile-hero">
+        <div className={heroRingClass}>
+          <div className="hero-core">
+            {state === "connected" ? <WaveIcon size={30} /> : <MicIcon size={28} />}
+          </div>
+        </div>
+        <div>
+          <h2 className="mobile-hero-title">{heroTitle}</h2>
+          <p className="mobile-hero-sub">{message}</p>
+        </div>
+        {wakeLockActive && (
+          <div className="wakelock-pill">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+            <span>Tela mantida ativa</span>
+          </div>
+        )}
+      </section>
 
       <audio ref={remoteAudioRef} autoPlay playsInline />
 
-      <div className="toggle-list">
-        <label className="toggle-item">
-          <input
-            type="checkbox"
-            checked={sendMic}
-            disabled={isActive || state === "connecting"}
-            onChange={(e) => setSendMic(e.target.checked)}
-          />
-          <span>Enviar microfone para o PC</span>
-        </label>
-        <label className="toggle-item">
-          <input
-            type="checkbox"
-            checked={receiveAudio}
-            disabled={isActive || state === "connecting"}
-            onChange={(e) => setReceiveAudio(e.target.checked)}
-          />
-          <span>Ouvir som do PC no celular</span>
-        </label>
-      </div>
+      {!isActive && (
+        <section className="mode-card" aria-label="Modos de áudio">
+          <span className="section-kicker">Modos de áudio</span>
 
-      {sendMic && receiveAudio && (
-        <p className="subtitle" style={{ marginTop: "-6px", marginBottom: "14px", color: "#fbbf24" }}>
-          ⚠️ Com microfone + som do PC ativos, o celular entra em modo chamada e reduz o volume. Para volume máximo, use fone ou desmarque o microfone.
-        </p>
+          <label className={`mode-row${isBusy ? " disabled" : ""}`}>
+            <input
+              className="mode-checkbox"
+              type="checkbox"
+              checked={sendMic}
+              disabled={isBusy}
+              onChange={(e) => setSendMic(e.target.checked)}
+            />
+            <div className="mode-info">
+              <div className="icon-box accent">
+                <MicIcon size={17} />
+              </div>
+              <div>
+                <span className="mode-title">Enviar microfone para o PC</span>
+                <span className="mode-sub">Celular → PC (Celular_Mic)</span>
+              </div>
+            </div>
+            <span className={`switch-track${sendMic ? " on" : ""}`} aria-hidden="true">
+              <span className="switch-thumb" />
+            </span>
+          </label>
+
+          <div className="mode-divider" />
+
+          <label className={`mode-row${isBusy ? " disabled" : ""}`}>
+            <input
+              className="mode-checkbox"
+              type="checkbox"
+              checked={receiveAudio}
+              disabled={isBusy}
+              onChange={(e) => setReceiveAudio(e.target.checked)}
+            />
+            <div className="mode-info">
+              <div className="icon-box">
+                <SpeakerIcon size={17} />
+              </div>
+              <div>
+                <span className="mode-title">Ouvir som do PC no celular</span>
+                <span className="mode-sub">PC → Celular (Celular_Speaker)</span>
+              </div>
+            </div>
+            <span className={`switch-track${receiveAudio ? " on" : ""}`} aria-hidden="true">
+              <span className="switch-thumb" />
+            </span>
+          </label>
+        </section>
       )}
 
-      <div className="actions">
+      <section className="quick-grid" aria-label="Controles rápidos">
         <button
-          className="btn-primary"
-          onClick={connect}
-          disabled={state === "connecting" || isActive}
+          type="button"
+          className={`quick-tile${state === "muted" ? " is-muted" : ""}`}
+          onClick={toggleMicMute}
+          disabled={!isActive || !sendMic}
         >
-          Conectar
+          <div className="icon-box accent">
+            <MicIcon size={19} />
+          </div>
+          <span>{state === "muted" ? "Desmutar Mic" : "Mutar Mic"}</span>
+          <span
+            className={`quick-tile-state${
+              !isActive || !sendMic ? "" : state === "muted" ? " warn" : " ok"
+            }`}
+          >
+            {!sendMic ? "Desativado" : state === "muted" ? "Mutado" : isActive ? "Ativo" : "Aguardando"}
+          </span>
         </button>
-        <button className="btn-warn" onClick={toggleMicMute} disabled={!isActive || !sendMic}>
-          {state === "muted" ? "Desmutar Mic" : "Mutar Mic"}
-        </button>
-        <button className="btn-secondary" onClick={toggleSpeakerMute} disabled={!isActive || !receiveAudio}>
-          {speakerMuted ? "Ativar Som do PC" : "Silenciar Som do PC"}
-        </button>
+
         <button
-          className="btn-danger"
-          onClick={() => cleanup("idle", "Desconectado")}
-          disabled={!isActive && state !== "connecting"}
+          type="button"
+          className={`quick-tile${speakerMuted && isActive ? " is-muted" : ""}`}
+          onClick={toggleSpeakerMute}
+          disabled={!isActive || !receiveAudio}
         >
-          Desconectar
+          <div className="icon-box">
+            <SpeakerIcon size={19} />
+          </div>
+          <span>{speakerMuted ? "Ativar Som do PC" : "Silenciar Som do PC"}</span>
+          <span
+            className={`quick-tile-state${
+              !isActive || !receiveAudio ? "" : speakerMuted ? " warn" : " ok"
+            }`}
+          >
+            {!receiveAudio ? "Desativado" : speakerMuted ? "Silenciado" : isActive ? "Ativo" : "Aguardando"}
+          </span>
         </button>
+      </section>
+
+      {sendMic && receiveAudio && (
+        <div className="warning-banner" role="note">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+            <path d="M12 9v4" />
+            <path d="M12 17h.01" />
+          </svg>
+          <span>
+            {isActive
+              ? "Os botões acima mutam cada canal sem desconectar. Para sair do modo chamada e ter volume máximo, desconecte e desmarque o microfone."
+              : "Com os dois modos ativos, o celular entra em modo chamada e reduz o volume. Use fone para melhor resultado."}
+          </span>
+        </div>
+      )}
+
+      <div className="mobile-actions">
+        {!isActive ? (
+          <button
+            type="button"
+            className="btn btn-primary btn-cta"
+            onClick={connect}
+            disabled={state === "connecting"}
+          >
+            {state === "connecting" ? "Conectando..." : "Conectar"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-danger btn-cta"
+            onClick={() => cleanup("idle", "Desconectado")}
+          >
+            <PowerIcon size={18} />
+            <span>Desconectar</span>
+          </button>
+        )}
+        <span className="mobile-footer-note">
+          WebRTC · TLS · {window.location.host || "rede local"}
+        </span>
       </div>
     </main>
   );

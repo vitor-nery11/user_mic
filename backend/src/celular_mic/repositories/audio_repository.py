@@ -248,7 +248,7 @@ class WindowsAudioRepository:
     ) -> None:
         self._sample_rate = sample_rate
         self._channels = channels
-        self._mic_device_hint = mic_device_hint or os.environ.get("CELULAR_MIC_DEVICE", "CABLE Input")
+        self._mic_device_hint = mic_device_hint or os.environ.get("CELULAR_MIC_DEVICE")
         env_speaker = os.environ.get("CELULAR_SPEAKER_DEVICE")
         self._explicit_speaker_hint = speaker_device_hint if speaker_device_hint is not None else env_speaker
         self._speaker_device_hint = self._explicit_speaker_hint or "Stereo Mix"
@@ -298,15 +298,63 @@ class WindowsAudioRepository:
         self._pyaudio_mod = pyaudio
         return pyaudio
 
-    def _find_device_index(self, sd: Any, hint: str, kind: str) -> int | None:
+    def _hostapi_priority(self, sd: Any, dev: dict[str, Any]) -> int:
+        hostapi_idx = dev.get("hostapi")
+        if hostapi_idx is None:
+            return 2
+        try:
+            hostapis = sd.query_hostapis()
+            name = str(hostapis[hostapi_idx].get("name", "")).lower()
+        except Exception:
+            return 2
+        if "wasapi" in name:
+            return 0
+        if "mme" in name:
+            return 1
+        if "directsound" in name:
+            return 3
+        return 2
+
+    def _find_device_index(
+        self,
+        sd: Any,
+        hint: str,
+        kind: str,
+        exclude_hints: tuple[str, ...] = (),
+    ) -> int | None:
         devices = sd.query_devices()
         channel_key = "max_output_channels" if kind == "output" else "max_input_channels"
         hint_lower = hint.lower()
+        excludes = tuple(h.lower() for h in exclude_hints)
+        candidates: list[tuple[int, int]] = []
         for idx, dev in enumerate(devices):
             name = str(dev.get("name", ""))
-            if dev.get(channel_key, 0) > 0 and hint_lower in name.lower():
-                return idx
-        return None
+            name_lower = name.lower()
+            if (
+                dev.get(channel_key, 0) > 0
+                and hint_lower in name_lower
+                and not any(ex in name_lower for ex in excludes)
+            ):
+                candidates.append((self._hostapi_priority(sd, dev), idx))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[0][1]
+
+    def _find_mic_output_index(self, sd: Any) -> int | None:
+        if self._mic_device_hint:
+            return self._find_device_index(sd, self._mic_device_hint, "output")
+        idx = self._find_device_index(sd, "CABLE Input", "output")
+        if idx is not None:
+            return idx
+        # No Windows em português, "CABLE Input" pode aparecer como
+        # "Alto-falantes (2- VB-Audio Virtual Cable)".
+        return self._find_device_index(
+            sd,
+            "VB-Audio Virtual Cable",
+            "output",
+            exclude_hints=("cable in 16",),
+        )
 
     def _select_loopback_device(self, pa: Any, pyaudio_mod: Any, hint: str | None) -> dict[str, Any] | None:
         loopbacks = list(pa.get_loopback_device_info_generator())
@@ -324,8 +372,9 @@ class WindowsAudioRepository:
         default_out = pa.get_device_info_by_index(wasapi_info["defaultOutputDevice"])
         default_name = str(default_out.get("name", ""))
 
-        # Evita realimentar o próprio áudio do microfone virtual (CABLE Input) no celular.
-        if self._mic_device_hint.lower() in default_name.lower():
+        # Evita realimentar o próprio áudio do microfone virtual (CABLE Input / VB-Audio) no celular.
+        mic_hint_lower = (self._mic_device_hint or "cable input").lower()
+        if mic_hint_lower in default_name.lower():
             non_cable = [
                 dev for dev in loopbacks if "cable" not in str(dev.get("name", "")).lower()
             ]
@@ -367,7 +416,11 @@ class WindowsAudioRepository:
         frame = AudioFrame(format="s16", layout=src_layout, samples=samples)
         frame.planes[0].update(in_data[: samples * self._loopback_channels * 2])
         frame.sample_rate = self._loopback_rate
-        chunks = [res.to_ndarray().tobytes() for res in self._loopback_resampler.resample(frame)]
+        sample_width = self._channels * 2
+        chunks = [
+            bytes(res.planes[0])[: res.samples * sample_width]
+            for res in self._loopback_resampler.resample(frame)
+        ]
         return b"".join(chunks)
 
     def _start_wasapi_loopback(self, hint: str | None) -> bool:
@@ -433,10 +486,11 @@ class WindowsAudioRepository:
             return
 
         sd = self._get_sd()
-        mic_idx = self._find_device_index(sd, self._mic_device_hint, "output")
+        mic_idx = self._find_mic_output_index(sd)
         if mic_idx is None:
+            target_label = self._mic_device_hint or "CABLE Input"
             raise WindowsAudioError(
-                f"Dispositivo virtual '{self._mic_device_hint}' não encontrado no Windows. "
+                f"Dispositivo virtual '{target_label}' não encontrado no Windows. "
                 "Instale o VB-Cable (https://vb-audio.com/Cable/) ou defina CELULAR_MIC_DEVICE."
             )
 
@@ -445,6 +499,8 @@ class WindowsAudioRepository:
             samplerate=self._sample_rate,
             channels=self._channels,
             dtype="int16",
+            blocksize=480,
+            latency=0.01,
         )
         self._out_stream.start()
 
@@ -487,7 +543,14 @@ class WindowsAudioRepository:
             )
 
         self._started = True
-        logger.info("Áudio Windows inicializado (saída para microfone virtual índice %s).", mic_idx)
+        mic_dev_name = str(sd.query_devices()[mic_idx].get("name", ""))
+        out_latency = getattr(self._out_stream, "latency", None)
+        logger.info(
+            "Áudio Windows inicializado (saída para microfone virtual índice %s: '%s', latência=%s).",
+            mic_idx,
+            mic_dev_name,
+            f"{out_latency * 1000:.0f}ms" if isinstance(out_latency, (int, float)) else "n/a",
+        )
 
     async def write_pcm(self, pcm_bytes: bytes) -> None:
         if not self._started or not pcm_bytes or self._out_stream is None:

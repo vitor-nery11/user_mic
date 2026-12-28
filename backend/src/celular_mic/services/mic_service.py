@@ -14,6 +14,7 @@ from celular_mic.core.security import (
 )
 from celular_mic.models.session import AuthResult, ClientInfo, ClientSnapshot, PcSnapshot, SessionStatus
 from celular_mic.repositories.session_repository import SessionRepository
+from celular_mic.services.audio_processor import AudioNoiseFilter, compute_audio_level
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ class MicService:
         session_repo: SessionRepository,
         audio_repo: Any,
         peer_factory: PeerFactory,
+        noise_filter: AudioNoiseFilter | None = None,
     ) -> None:
         self._token_service = token_service
         self._rate_limiter = rate_limiter
@@ -45,6 +47,7 @@ class MicService:
         self._session_repo = session_repo
         self._audio_repo = audio_repo
         self._peer_factory = peer_factory
+        self._noise_filter = noise_filter or AudioNoiseFilter()
 
     @property
     def status(self) -> SessionStatus:
@@ -135,6 +138,9 @@ class MicService:
             status=self._session_repo.status,
             muted=self._session_repo.muted,
             speakerMuted=self._session_repo.speaker_muted,
+            noiseReduction=self._session_repo.noise_reduction,
+            micLevel=round(self._session_repo.mic_level, 3),
+            speakerLevel=round(self._session_repo.speaker_level, 3),
             mobileUrl=f"https://{lan_ip}:{port}/?token={self._token_service.token}",
             tlsFingerprint=tls_fingerprint,
             client=client_snapshot,
@@ -161,15 +167,29 @@ class MicService:
         await self._session_repo.notify_listeners()
         return client
 
+    def get_audio_levels(self) -> tuple[float, float]:
+        if self._session_repo.status == SessionStatus.WAITING or self._session_repo.active_client is None:
+            return 0.0, 0.0
+        mic = 0.0 if self._session_repo.muted else self._session_repo.mic_level
+        spk = 0.0 if self._session_repo.speaker_muted else self._session_repo.speaker_level
+        return round(mic, 3), round(spk, 3)
+
     async def _handle_pcm(self, pcm_bytes: bytes) -> None:
         if self._session_repo.muted or self._session_repo.status == SessionStatus.WAITING:
+            self._session_repo.mic_level = 0.0
             return
+        if self._session_repo.noise_reduction:
+            pcm_bytes = self._noise_filter.process(pcm_bytes)
+        self._session_repo.mic_level = compute_audio_level(pcm_bytes)
         await self._audio_repo.write_pcm(pcm_bytes)
 
     async def _read_speaker_pcm(self, num_bytes: int) -> bytes:
         if self._session_repo.speaker_muted or self._session_repo.status == SessionStatus.WAITING:
+            self._session_repo.speaker_level = 0.0
             return b"\x00" * num_bytes
-        return await self._audio_repo.read_speaker_pcm(num_bytes)
+        data = await self._audio_repo.read_speaker_pcm(num_bytes)
+        self._session_repo.speaker_level = compute_audio_level(data)
+        return data
 
     async def _on_peer_disconnect(self) -> None:
         await self.disconnect_client()
@@ -197,6 +217,8 @@ class MicService:
             if client is None or client.client_id != client_id:
                 raise PermissionError("Cliente não autorizado para esta sessão.")
             self._session_repo.muted = bool(muted)
+            if self._session_repo.muted:
+                self._session_repo.mic_level = 0.0
             self._session_repo.status = SessionStatus.MUTED if self._session_repo.muted else SessionStatus.CONNECTED
             status = self._session_repo.status
         await self._session_repo.notify_listeners()
@@ -205,6 +227,8 @@ class MicService:
     async def set_muted_by_pc(self, muted: bool) -> SessionStatus:
         async with self._session_repo.lock:
             self._session_repo.muted = bool(muted)
+            if self._session_repo.muted:
+                self._session_repo.mic_level = 0.0
             if self._session_repo.active_client is not None:
                 self._session_repo.status = SessionStatus.MUTED if self._session_repo.muted else SessionStatus.CONNECTED
             status = self._session_repo.status
@@ -214,9 +238,20 @@ class MicService:
     async def set_speaker_muted_by_pc(self, muted: bool) -> bool:
         async with self._session_repo.lock:
             self._session_repo.speaker_muted = bool(muted)
+            if self._session_repo.speaker_muted:
+                self._session_repo.speaker_level = 0.0
             speaker_muted = self._session_repo.speaker_muted
         await self._session_repo.notify_listeners()
         return speaker_muted
+
+    async def set_noise_reduction_by_pc(self, enabled: bool) -> bool:
+        async with self._session_repo.lock:
+            self._session_repo.noise_reduction = bool(enabled)
+            if not self._session_repo.noise_reduction:
+                self._noise_filter.reset()
+            noise_reduction = self._session_repo.noise_reduction
+        await self._session_repo.notify_listeners()
+        return noise_reduction
 
     async def disconnect_client(self, client_id: str | None = None) -> None:
         async with self._session_repo.lock:
@@ -228,6 +263,8 @@ class MicService:
             self._session_repo.active_peer = None
             self._session_repo.active_client = None
             self._session_repo.muted = False
+            self._session_repo.mic_level = 0.0
+            self._session_repo.speaker_level = 0.0
             self._session_repo.status = SessionStatus.WAITING
 
         if peer is not None:

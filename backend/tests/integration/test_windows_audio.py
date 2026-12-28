@@ -185,3 +185,37 @@ async def test_windows_audio_repository_wasapi_loopback_avoids_vbcable_feedback(
     await repo.stop()
     assert fake_pa.instance.streams[0].closed is True
     assert fake_pa.instance.terminated is True
+
+
+class FakeSoundDeviceWithHostApis(FakeSoundDevice):
+    def __init__(self, devices: list[dict], hostapis: list[dict]) -> None:
+        super().__init__(devices)
+        self._hostapis = hostapis
+        self.opened_out_devices: list[int] = []
+
+    def query_hostapis(self):
+        return self._hostapis
+
+    def RawOutputStream(self, **kwargs):
+        self.opened_out_devices.append(kwargs["device"])
+        return super().RawOutputStream(**kwargs)
+
+
+async def test_windows_audio_repository_prefers_wasapi_and_localized_vbcable() -> None:
+    hostapis = [
+        {"name": "MME"},
+        {"name": "Windows DirectSound"},
+        {"name": "Windows WASAPI"},
+    ]
+    devices = [
+        {"name": "CABLE In 16 Ch (2- VB-Audio Virtual Cable)", "hostapi": 2, "max_output_channels": 2, "max_input_channels": 0},
+        {"name": "Alto-falantes (2- VB-Audio Virt", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 0},
+        {"name": "Alto-falantes (2- VB-Audio Virtual Cable)", "hostapi": 1, "max_output_channels": 2, "max_input_channels": 0},
+        {"name": "Alto-falantes (2- VB-Audio Virtual Cable)", "hostapi": 2, "max_output_channels": 2, "max_input_channels": 0},
+    ]
+    fake_sd = FakeSoundDeviceWithHostApis(devices, hostapis)
+    repo = WindowsAudioRepository(sounddevice_module=fake_sd)
+
+    await repo.start()
+    assert fake_sd.opened_out_devices == [3]
+    await repo.stop()

@@ -35,6 +35,10 @@ class MuteRequest(BaseModel):
     muted: bool = False
 
 
+class NoiseReductionRequest(BaseModel):
+    enabled: bool = True
+
+
 class ClientSnapshot(BaseModel):
     remoteIp: str
     userAgent: str
@@ -45,6 +49,9 @@ class PcSnapshot(BaseModel):
     status: SessionStatus
     muted: bool
     speakerMuted: bool = False
+    noiseReduction: bool = True
+    micLevel: float = 0.0
+    speakerLevel: float = 0.0
     mobileUrl: str
     tlsFingerprint: str
     client: ClientSnapshot | None = None

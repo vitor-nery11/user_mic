@@ -16,6 +16,9 @@ class SessionRepository:
         self.status: SessionStatus = SessionStatus.WAITING
         self.muted: bool = False
         self.speaker_muted: bool = False
+        self.noise_reduction: bool = True
+        self.mic_level: float = 0.0
+        self.speaker_level: float = 0.0
         self._listeners: set[Callable[[], Awaitable[None]]] = set()
 
     @property

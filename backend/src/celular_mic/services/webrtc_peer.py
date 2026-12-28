@@ -80,6 +80,7 @@ class WebRtcAudioReceiver:
 
         @self._pc.on("track")
         def on_track(track) -> None:
+            logger.info("Track WebRTC recebida: kind=%s", track.kind)
             if track.kind != "audio":
                 self._blackhole.addTrack(track)
                 return
@@ -96,16 +97,27 @@ class WebRtcAudioReceiver:
                     await self._on_disconnect()
 
     async def _consume_audio_track(self, track) -> None:
+        frames_seen = 0
         try:
             while not self._closed:
                 frame = await track.recv()
                 for resampled in self._resampler.resample(frame):
-                    pcm_bytes = resampled.to_ndarray().tobytes()
+                    # Para formato empacotado s16 stereo, evita depender de numpy (to_ndarray).
+                    raw_bytes = bytes(resampled.planes[0])
+                    expected_len = resampled.samples * 4
+                    pcm_bytes = raw_bytes[:expected_len] if len(raw_bytes) > expected_len else raw_bytes
                     if pcm_bytes:
+                        frames_seen += 1
+                        if frames_seen == 1 or frames_seen % 500 == 0:
+                            logger.info(
+                                "Áudio recebido do celular: frame #%d (%d bytes)",
+                                frames_seen,
+                                len(pcm_bytes),
+                            )
                         await self._on_pcm(pcm_bytes)
         except Exception as exc:
             if not self._closed:
-                logger.debug("Track de áudio encerrada: %s", exc)
+                logger.warning("Track de áudio encerrada: %s", exc, exc_info=True)
 
     async def handle_offer(self, sdp: str, sdp_type: str) -> tuple[str, str]:
         offer = RTCSessionDescription(sdp=sdp, type=sdp_type)
