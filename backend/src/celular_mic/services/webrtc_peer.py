@@ -96,11 +96,58 @@ class WebRtcAudioReceiver:
                 if self._on_disconnect is not None:
                     await self._on_disconnect()
 
+    def _tune_receiver_jitter_buffer(self) -> None:
+        """Reduz o prefetch padrão do jitter buffer do aiortc para uso em LAN (menor latência)."""
+        try:
+            for transceiver in self._pc.getTransceivers():
+                receiver = getattr(transceiver, "receiver", None)
+                if receiver is None or getattr(getattr(receiver, "track", None), "kind", None) != "audio":
+                    continue
+                jb = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
+                if jb is not None and hasattr(jb, "_keep") and jb._keep > 1:
+                    jb._keep = 1
+                    logger.info("Jitter buffer de áudio ajustado para baixa latência (keep=1).")
+        except Exception as exc:
+            logger.debug("Não foi possível ajustar jitter buffer: %s", exc)
+
+    def _drain_stale_frames(self, track, current_frame, max_backlog: int = 1):
+        """Descarta frames antigos acumulados na fila interna do aiortc (anti-drift)."""
+        q = getattr(track, "_queue", None)
+        if q is None:
+            return current_frame, 0
+        latest = current_frame
+        dropped = 0
+        while q.qsize() > max_backlog:
+            try:
+                nxt = q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if nxt is None:
+                # Preserva o sentinela de fim de stream do aiortc.
+                q.put_nowait(None)
+                break
+            latest = nxt
+            dropped += 1
+        return latest, dropped
+
     async def _consume_audio_track(self, track) -> None:
         frames_seen = 0
+        dropped_total = 0
+        last_drop_log = time.monotonic()
         try:
             while not self._closed:
                 frame = await track.recv()
+                frame, dropped = self._drain_stale_frames(track, frame, max_backlog=1)
+                if dropped:
+                    dropped_total += dropped
+                    now = time.monotonic()
+                    if now - last_drop_log >= 5.0:
+                        logger.info(
+                            "Anti-drift: %d frame(s) atrasado(s) descartado(s) (total: %d).",
+                            dropped,
+                            dropped_total,
+                        )
+                        last_drop_log = now
                 for resampled in self._resampler.resample(frame):
                     # Para formato empacotado s16 stereo, evita depender de numpy (to_ndarray).
                     raw_bytes = bytes(resampled.planes[0])
@@ -110,9 +157,10 @@ class WebRtcAudioReceiver:
                         frames_seen += 1
                         if frames_seen == 1 or frames_seen % 500 == 0:
                             logger.info(
-                                "Áudio recebido do celular: frame #%d (%d bytes)",
+                                "Áudio recebido do celular: frame #%d (%d bytes, descartados=%d)",
                                 frames_seen,
                                 len(pcm_bytes),
+                                dropped_total,
                             )
                         await self._on_pcm(pcm_bytes)
         except Exception as exc:
@@ -122,6 +170,7 @@ class WebRtcAudioReceiver:
     async def handle_offer(self, sdp: str, sdp_type: str) -> tuple[str, str]:
         offer = RTCSessionDescription(sdp=sdp, type=sdp_type)
         await self._pc.setRemoteDescription(offer)
+        self._tune_receiver_jitter_buffer()
         answer = await self._pc.createAnswer()
         await self._pc.setLocalDescription(answer)
         return self._pc.localDescription.sdp, self._pc.localDescription.type
