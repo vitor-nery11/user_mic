@@ -52,6 +52,8 @@ class PcSnapshot(BaseModel):
     noiseReduction: bool = True
     micLevel: float = 0.0
     speakerLevel: float = 0.0
+    inputDeviceName: str = "Celular_Mic"
+    outputDeviceName: str = "Celular_Speaker"
     mobileUrl: str
     tlsFingerprint: str
     client: ClientSnapshot | None = None

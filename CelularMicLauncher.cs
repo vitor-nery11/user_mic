@@ -2,14 +2,93 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
+using System.Text;
 using System.Threading;
 
 namespace CelularMicLauncher
 {
     internal static class Program
     {
-        private const int ServerPort = 8443;
-        private const string DashboardUrl = "https://127.0.0.1:8443/pc";
+        private const int DefaultServerPort = 8443;
+
+        private static int ParsePort(string[] args)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                string arg = args[i];
+                if (string.Equals(arg, "--port", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                {
+                    int parsed;
+                    if (int.TryParse(args[i + 1], out parsed) && parsed > 0 && parsed <= 65535)
+                    {
+                        return parsed;
+                    }
+                }
+                else if (arg.StartsWith("--port=", StringComparison.OrdinalIgnoreCase))
+                {
+                    int parsed;
+                    if (int.TryParse(arg.Substring("--port=".Length), out parsed) && parsed > 0 && parsed <= 65535)
+                    {
+                        return parsed;
+                    }
+                }
+            }
+            return DefaultServerPort;
+        }
+
+        private static string QuoteArg(string arg)
+        {
+            if (string.IsNullOrEmpty(arg))
+            {
+                return "\"\"";
+            }
+            if (arg.IndexOfAny(new[] { ' ', '\t', '"' }) == -1)
+            {
+                return arg;
+            }
+            var sb = new StringBuilder();
+            sb.Append('"');
+            int backslashes = 0;
+            foreach (char c in arg)
+            {
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0)
+            {
+                sb.Append('\\', backslashes * 2);
+            }
+            sb.Append('"');
+            return sb.ToString();
+        }
+
+        private static string BuildArguments(string[] args)
+        {
+            var sb = new StringBuilder("-u -m celular_mic.main");
+            foreach (string arg in args)
+            {
+                sb.Append(' ');
+                sb.Append(QuoteArg(arg));
+            }
+            return sb.ToString();
+        }
 
         private static bool IsPortOpen(int port)
         {
@@ -33,20 +112,20 @@ namespace CelularMicLauncher
             }
         }
 
-        private static void OpenDashboard()
+        private static void OpenDashboard(string dashboardUrl)
         {
             try
             {
                 Process.Start(new ProcessStartInfo
                 {
-                    FileName = DashboardUrl,
+                    FileName = dashboardUrl,
                     UseShellExecute = true
                 });
             }
             catch (Exception ex)
             {
                 Console.WriteLine("Nao foi possivel abrir o navegador automaticamente: " + ex.Message);
-                Console.WriteLine("Acesse manualmente: " + DashboardUrl);
+                Console.WriteLine("Acesse manualmente: " + dashboardUrl);
             }
         }
 
@@ -54,11 +133,14 @@ namespace CelularMicLauncher
         {
             Console.Title = "Celular Mic";
 
-            if (IsPortOpen(ServerPort))
+            int serverPort = ParsePort(args);
+            string dashboardUrl = "https://127.0.0.1:" + serverPort + "/pc";
+
+            if (IsPortOpen(serverPort))
             {
-                Console.WriteLine("O servidor Celular Mic ja esta rodando na porta " + ServerPort + ".");
-                Console.WriteLine("Abrindo painel: " + DashboardUrl);
-                OpenDashboard();
+                Console.WriteLine("O servidor Celular Mic ja esta rodando na porta " + serverPort + ".");
+                Console.WriteLine("Abrindo painel: " + dashboardUrl);
+                OpenDashboard(dashboardUrl);
                 return 0;
             }
 
@@ -79,26 +161,38 @@ namespace CelularMicLauncher
             var startInfo = new ProcessStartInfo
             {
                 FileName = pythonExe,
-                Arguments = "-u -m celular_mic.main" + (args.Length > 0 ? " " + string.Join(" ", args) : ""),
+                Arguments = BuildArguments(args),
                 WorkingDirectory = backendDir,
                 UseShellExecute = false
             };
             startInfo.EnvironmentVariables["PYTHONPATH"] = "src";
 
             var proc = new Process { StartInfo = startInfo };
+            int shutdownStarted = 0;
 
             Console.CancelKeyPress += (sender, e) =>
             {
+                // Mantem o launcher vivo enquanto o Python encerra graciosamente via Ctrl+C.
                 e.Cancel = true;
-                try
+                if (Interlocked.Exchange(ref shutdownStarted, 1) == 0)
                 {
-                    if (!proc.HasExited)
+                    var killer = new Thread(() =>
                     {
-                        proc.Kill();
-                    }
-                }
-                catch
-                {
+                        try
+                        {
+                            if (!proc.WaitForExit(5000) && !proc.HasExited)
+                            {
+                                proc.Kill();
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    })
+                    {
+                        IsBackground = true
+                    };
+                    killer.Start();
                 }
             };
 
@@ -122,9 +216,9 @@ namespace CelularMicLauncher
                     {
                         return;
                     }
-                    if (IsPortOpen(ServerPort))
+                    if (IsPortOpen(serverPort))
                     {
-                        OpenDashboard();
+                        OpenDashboard(dashboardUrl);
                         return;
                     }
                     Thread.Sleep(250);

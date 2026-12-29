@@ -55,17 +55,40 @@ class AudioNoiseFilter:
         prev_in = self._prev_in
         prev_out = self._prev_out
 
-        # 1) Passa-alta por canal + cálculo de energia (RMS) do frame
+        # 1) Passa-alta por canal + cálculo de energia (RMS) em única passagem sem lista float extra
         sum_sq = 0.0
-        hp = [0.0] * total
-        for i in range(total):
-            c = i % ch
-            x = float(samples[i])
-            y = alpha * (prev_out[c] + x - prev_in[c])
-            prev_in[c] = x
-            prev_out[c] = y
-            hp[i] = y
-            sum_sq += y * y
+        if ch == 2:
+            p_in_0, p_in_1 = prev_in[0], prev_in[1]
+            p_out_0, p_out_1 = prev_out[0], prev_out[1]
+            end_even = total - (total % 2)
+            for i in range(0, end_even, 2):
+                x0 = samples[i]
+                y0 = alpha * (p_out_0 + x0 - p_in_0)
+                p_in_0 = x0
+                p_out_0 = y0
+
+                x1 = samples[i + 1]
+                y1 = alpha * (p_out_1 + x1 - p_in_1)
+                p_in_1 = x1
+                p_out_1 = y1
+
+                sum_sq += y0 * y0 + y1 * y1
+                s0 = int(y0)
+                samples[i] = 32767 if s0 > 32767 else (-32768 if s0 < -32768 else s0)
+                s1 = int(y1)
+                samples[i + 1] = 32767 if s1 > 32767 else (-32768 if s1 < -32768 else s1)
+            prev_in[0], prev_in[1] = p_in_0, p_in_1
+            prev_out[0], prev_out[1] = p_out_0, p_out_1
+        else:
+            for i in range(total):
+                c = i % ch
+                x = float(samples[i])
+                y = alpha * (prev_out[c] + x - prev_in[c])
+                prev_in[c] = x
+                prev_out[c] = y
+                sum_sq += y * y
+                s = int(y)
+                samples[i] = 32767 if s > 32767 else (-32768 if s < -32768 else s)
 
         rms = math.sqrt(sum_sq / total) if total > 0 else 0.0
         frames = total // ch
@@ -78,23 +101,23 @@ class AudioNoiseFilter:
         else:
             target_gain = 0.0
 
-        # 2) Noise gate suave (envelope por frame de amostra para evitar estalos)
+        # 2) Noise gate suave (evita loop quando gate já está totalmente aberto em 1.0)
         gain = self._gain
+        if gain == 1.0 and target_gain == 1.0:
+            return samples.tobytes()
+
         coeff = self._attack_coeff if target_gain > gain else self._release_coeff
+        one_minus_coeff = 1.0 - coeff
         for i in range(0, total, ch):
-            gain = coeff * gain + (1.0 - coeff) * target_gain
+            gain = coeff * gain + one_minus_coeff * target_gain
             if gain < 0.0005 and target_gain == 0.0:
                 gain = 0.0
             for c in range(ch):
                 idx = i + c
                 if idx >= total:
                     break
-                val = int(hp[idx] * gain)
-                if val > 32767:
-                    val = 32767
-                elif val < -32768:
-                    val = -32768
-                samples[idx] = val
+                val = int(samples[idx] * gain)
+                samples[idx] = 32767 if val > 32767 else (-32768 if val < -32768 else val)
 
         self._gain = gain
         return samples.tobytes()

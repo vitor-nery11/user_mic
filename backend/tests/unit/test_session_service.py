@@ -143,3 +143,29 @@ async def test_mute_blocks_pcm_and_stop_cleans_up(service_env) -> None:
 
     await service.stop()
     assert audio_repo.stopped is True
+
+
+async def test_pc_mute_and_disconnect_sync_mobile_ws(service_env) -> None:
+    service, _, peers, _ = service_env
+    sent_messages: list[dict] = []
+    closed_events: list[tuple[int, str]] = []
+
+    async def fake_send(msg: dict) -> None:
+        sent_messages.append(msg)
+
+    async def fake_close(code: int, reason: str) -> None:
+        closed_events.append((code, reason))
+
+    client = await service.register_client("192.168.1.21", "MobileBrowser")
+    assert client is not None
+    service.attach_mobile_ws(client.client_id, fake_send, fake_close)
+
+    await service.set_muted_by_pc(True)
+    assert sent_messages[-1] == {"type": "status", "status": "muted"}
+
+    await service.set_muted_by_pc(False)
+    assert sent_messages[-1] == {"type": "status", "status": "connected"}
+
+    await service.rotate_token_and_disconnect()
+    assert peers[0].closed is True
+    assert closed_events == [(1000, "Token revogado pelo painel do PC")]

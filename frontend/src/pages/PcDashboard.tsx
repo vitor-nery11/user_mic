@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 
 interface ClientSnapshot {
@@ -14,6 +14,8 @@ interface PcSnapshot {
   noiseReduction?: boolean;
   micLevel?: number;
   speakerLevel?: number;
+  inputDeviceName?: string;
+  outputDeviceName?: string;
   mobileUrl: string;
   tlsFingerprint: string;
   client: ClientSnapshot | null;
@@ -88,6 +90,7 @@ export function PcDashboard() {
   const [logFile, setLogFile] = useState<string>("");
   const [micLevel, setMicLevel] = useState<number>(0);
   const [speakerLevel, setSpeakerLevel] = useState<number>(0);
+  const copyTimerRef = useRef<number | null>(null);
 
   async function fetchLogs() {
     try {
@@ -104,6 +107,8 @@ export function PcDashboard() {
   useEffect(() => {
     let active = true;
     let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
 
     fetch("/api/pc/status")
       .then((res) => {
@@ -123,58 +128,99 @@ export function PcDashboard() {
 
     fetchLogs();
 
-    const wsUrl = `wss://${window.location.host}/api/pc/ws`;
-    ws = new WebSocket(wsUrl);
-    ws.onmessage = (event) => {
+    function connectWs() {
       if (!active) return;
-      const data: PcSnapshot | LevelsMessage = JSON.parse(event.data);
-      if ("type" in data) {
-        if (data.type === "levels") {
-          setMicLevel(data.micLevel);
-          setSpeakerLevel(data.speakerLevel);
+      const wsUrl = `wss://${window.location.host}/api/pc/ws`;
+      ws = new WebSocket(wsUrl);
+      ws.onopen = () => {
+        attempt = 0;
+        if (active) setError("");
+      };
+      ws.onmessage = (event) => {
+        if (!active) return;
+        try {
+          const data: PcSnapshot | LevelsMessage = JSON.parse(event.data);
+          if ("type" in data) {
+            if (data.type === "levels") {
+              setMicLevel(data.micLevel);
+              setSpeakerLevel(data.speakerLevel);
+            }
+            return;
+          }
+          setSnapshot(data);
+          setMicLevel(data.micLevel ?? 0);
+          setSpeakerLevel(data.speakerLevel ?? 0);
+          fetchLogs();
+        } catch {
+          if (active) setError("Resposta inválida recebida do servidor local.");
         }
-        return;
-      }
-      setSnapshot(data);
-      setMicLevel(data.micLevel ?? 0);
-      setSpeakerLevel(data.speakerLevel ?? 0);
-      fetchLogs();
-    };
-    ws.onerror = () => {
-      if (active) setError("Conexão em tempo real com o servidor local falhou.");
-    };
+      };
+      ws.onerror = () => {
+        if (active) setError("Conexão em tempo real com o servidor local falhou.");
+      };
+      ws.onclose = () => {
+        if (!active) return;
+        const delay = Math.min(10000, 1000 * Math.pow(2, attempt));
+        attempt += 1;
+        reconnectTimer = window.setTimeout(connectWs, delay);
+      };
+    }
+
+    connectWs();
 
     return () => {
       active = false;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
       ws?.close();
     };
   }, []);
 
   useEffect(() => {
     if (!snapshot?.mobileUrl) return;
-    QRCode.toDataURL(snapshot.mobileUrl, { width: 220, margin: 1 }).then(setQrDataUrl);
+    QRCode.toDataURL(snapshot.mobileUrl, { width: 220, margin: 1 })
+      .then(setQrDataUrl)
+      .catch(() => {});
   }, [snapshot?.mobileUrl]);
 
   async function postAction(endpoint: string, body?: object) {
     setError("");
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    if (!res.ok) {
-      setError(`Falha na ação (${res.status})`);
-      return;
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      if (!res.ok) {
+        setError(`Falha na ação (${res.status})`);
+        return;
+      }
+      const data: PcSnapshot = await res.json();
+      setSnapshot(data);
+      setMicLevel(data.micLevel ?? 0);
+      setSpeakerLevel(data.speakerLevel ?? 0);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(`Erro ao comunicar com o servidor: ${msg}`);
     }
-    const data: PcSnapshot = await res.json();
-    setSnapshot(data);
   }
 
   async function copyUrl() {
     if (!snapshot?.mobileUrl) return;
-    await navigator.clipboard.writeText(snapshot.mobileUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    try {
+      await navigator.clipboard.writeText(snapshot.mobileUrl);
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setError("Não foi possível copiar o link automaticamente.");
+    }
   }
 
   const pillClass = error
@@ -223,11 +269,11 @@ export function PcDashboard() {
         <div className="pc-header-meta">
           <div className="route-chip">
             <span className="route-chip-label">IN</span>
-            <span className="route-chip-value">Celular_Mic</span>
+            <span className="route-chip-value">{snapshot?.inputDeviceName || "Celular_Mic"}</span>
           </div>
           <div className="route-chip">
             <span className="route-chip-label">OUT</span>
-            <span className="route-chip-value">Celular_Speaker</span>
+            <span className="route-chip-value">{snapshot?.outputDeviceName || "Celular_Speaker"}</span>
           </div>
           <div className={pillClass} role="status">
             <span className="status-dot" />

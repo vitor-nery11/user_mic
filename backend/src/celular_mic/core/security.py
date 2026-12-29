@@ -32,24 +32,53 @@ class TokenService:
 
 
 class RateLimiter:
-    """Limitador de taxa em janela deslizante por endereço IP."""
+    """Limitador de taxa em janela deslizante por endereço IP com teto de memória."""
 
     def __init__(
         self,
         max_attempts: int = 10,
         window_seconds: float = 60.0,
         block_seconds: float = 120.0,
+        max_keys: int = 1024,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._max_attempts = max_attempts
         self._window_seconds = window_seconds
         self._block_seconds = block_seconds
+        self._max_keys = max(1, max_keys)
         self._clock = clock or time.monotonic
         self._failures: dict[str, deque[float]] = defaultdict(deque)
         self._blocked_until: dict[str, float] = {}
 
+    def _cleanup_expired(self, now: float) -> None:
+        expired_blocks = [k for k, until in self._blocked_until.items() if now >= until]
+        for k in expired_blocks:
+            del self._blocked_until[k]
+            self._failures.pop(k, None)
+
+        cutoff = now - self._window_seconds
+        empty_keys: list[str] = []
+        for k, attempts in self._failures.items():
+            while attempts and attempts[0] < cutoff:
+                attempts.popleft()
+            if not attempts and k not in self._blocked_until:
+                empty_keys.append(k)
+        for k in empty_keys:
+            self._failures.pop(k, None)
+
+    def _enforce_max_keys(self, key: str) -> None:
+        while len(self._failures) + len(set(self._blocked_until) - set(self._failures)) > self._max_keys:
+            oldest_key = next(iter(self._failures), None)
+            if oldest_key is None:
+                oldest_key = next(iter(self._blocked_until), None)
+            if oldest_key is None or oldest_key == key:
+                break
+            self._failures.pop(oldest_key, None)
+            self._blocked_until.pop(oldest_key, None)
+
     def is_blocked(self, key: str) -> bool:
         now = self._clock()
+        self._cleanup_expired(now)
         until = self._blocked_until.get(key)
         if until is None:
             return False
@@ -62,7 +91,8 @@ class RateLimiter:
     def record_failure(self, key: str) -> bool:
         """Registra uma falha de autenticação. Retorna True se o IP passou a ficar bloqueado."""
         now = self._clock()
-        if self.is_blocked(key):
+        self._cleanup_expired(now)
+        if key in self._blocked_until:
             return True
 
         attempts = self._failures[key]
@@ -73,7 +103,9 @@ class RateLimiter:
         attempts.append(now)
         if len(attempts) >= self._max_attempts:
             self._blocked_until[key] = now + self._block_seconds
+            self._enforce_max_keys(key)
             return True
+        self._enforce_max_keys(key)
         return False
 
     def reset(self, key: str) -> None:

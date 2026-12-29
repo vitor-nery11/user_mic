@@ -42,3 +42,18 @@ async def test_drain_stale_frames_preserves_none_sentinel() -> None:
         assert track._queue.get_nowait() is None
     finally:
         await receiver.close()
+
+
+async def test_add_ice_candidate_ignores_malformed_candidate() -> None:
+    async def noop_pcm(_data: bytes) -> None:
+        pass
+
+    receiver = WebRtcAudioReceiver(on_pcm=noop_pcm)
+    try:
+        # Não deve lançar ValueError/TypeError em candidato malformado
+        await receiver.add_ice_candidate(
+            {"candidate": "candidate:123 bad_comp udp bad_prio 192.168.1.10 bad_port typ host"}
+        )
+        await receiver.add_ice_candidate({"candidate": 12345})  # type: ignore[dict-item]
+    finally:
+        await receiver.close()

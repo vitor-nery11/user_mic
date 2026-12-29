@@ -63,7 +63,7 @@ def create_app(
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
-            "script-src 'self' 'unsafe-inline'; "
+            "script-src 'self'; "
             "style-src 'self' 'unsafe-inline'; "
             "connect-src 'self' wss:; "
             "img-src 'self' data:; "
@@ -140,7 +140,7 @@ def main() -> None:
         tls_fingerprint=cert_paths.fingerprint_sha256,
     )
 
-    url = f"https://{lan_ip}:{args.port}/?token={token_service.token}"
+    url = f"https://{lan_ip}:{args.port}/#token={token_service.token}"
     pc_url = f"https://127.0.0.1:{args.port}/pc"
     print("\n" + "=" * 60)
     print("🎙️  CELULAR MIC INICIADO (FastAPI + PipeWire + WebRTC + TLS)")

@@ -219,3 +219,67 @@ async def test_windows_audio_repository_prefers_wasapi_and_localized_vbcable() -
     await repo.start()
     assert fake_sd.opened_out_devices == [3]
     await repo.stop()
+
+
+async def test_windows_audio_repository_rollback_and_write_error_handling() -> None:
+    class FailingInputSoundDevice(FakeSoundDevice):
+        def RawInputStream(self, **kwargs):
+            raise RuntimeError("falha simulada no dispositivo de entrada")
+
+    class FailingWriteStream(FakeStream):
+        def write(self, data: bytes) -> None:
+            raise RuntimeError("VB-Cable desconectado")
+
+    devices = [
+        {"name": "CABLE Input (VB-Audio Virtual Cable)", "max_output_channels": 2, "max_input_channels": 0},
+        {"name": "Stereo Mix (Realtek)", "max_output_channels": 0, "max_input_channels": 2},
+    ]
+    failing_sd = FailingInputSoundDevice(devices)
+    repo_fail = WindowsAudioRepository(sounddevice_module=failing_sd, speaker_device_hint="Stereo Mix")
+    with pytest.raises(RuntimeError, match="falha simulada"):
+        await repo_fail.start()
+    assert repo_fail.is_started is False
+    assert failing_sd.out_streams[0].closed is True
+
+    # write_pcm não deve propagar exceções de driver
+    sd_ok = FakeSoundDevice(
+        [{"name": "CABLE Input (VB-Audio Virtual Cable)", "max_output_channels": 2, "max_input_channels": 0}]
+    )
+    repo_ok = WindowsAudioRepository(sounddevice_module=sd_ok)
+    await repo_ok.start()
+    repo_ok._out_stream = FailingWriteStream()
+    await repo_ok.write_pcm(b"\x01\x02\x03\x04")  # não deve lançar
+    await repo_ok.stop()
+
+
+async def test_windows_loopback_buffer_truncation_stays_frame_aligned() -> None:
+    fake_sd = FakeSoundDevice(
+        [{"name": "CABLE Input (VB-Audio Virtual Cable)", "max_output_channels": 2, "max_input_channels": 0}]
+    )
+    pa_devices = [
+        {"index": 0, "name": "Speakers (Realtek)", "isLoopbackDevice": False},
+        {
+            "index": 1,
+            "name": "Speakers (Realtek) [Loopback]",
+            "isLoopbackDevice": True,
+            "defaultSampleRate": 48000.0,
+            "maxInputChannels": 2,
+        },
+    ]
+    fake_pa = FakePyAudioModule(pa_devices, default_out_idx=0)
+    repo = WindowsAudioRepository(sounddevice_module=fake_sd, pyaudio_module=fake_pa)
+    await repo.start()
+    repo._loopback_max_raw_bytes = 8
+
+    # 11 bytes de entrada -> excesso de 3 bytes alinhado a 4 bytes = 0 bytes removidos;
+    # depois +4 bytes (total 15) -> excesso 7 alinhado a 4 = remove 4 bytes inteiros (frame alinhado).
+    cb = fake_pa.instance.streams[0].callback
+    cb(b"ABCD" + b"EFGH" + b"IJK", 2, None, 0)
+    assert len(repo._loopback_buffer) % 4 != 0 or len(repo._loopback_buffer) == 11
+    cb(b"LMNO", 1, None, 0)
+    assert bytes(repo._loopback_buffer[:4]) == b"EFGH"
+
+    chunk = await repo.read_speaker_pcm(8)
+    assert len(chunk) == 8
+    assert chunk == b"EFGHIJKL"
+    await repo.stop()

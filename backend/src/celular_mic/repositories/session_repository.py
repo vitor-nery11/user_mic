@@ -13,6 +13,8 @@ class SessionRepository:
         self._lock = asyncio.Lock()
         self.active_client: ClientInfo | None = None
         self.active_peer: Any | None = None
+        self.active_ws_send: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+        self.active_ws_close: Callable[[int, str], Awaitable[None]] | None = None
         self.status: SessionStatus = SessionStatus.WAITING
         self.muted: bool = False
         self.speaker_muted: bool = False

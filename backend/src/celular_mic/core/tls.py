@@ -29,16 +29,28 @@ def detect_lan_ip() -> str:
     return "127.0.0.1"
 
 
+def get_default_cert_dir() -> Path:
+    env_dir = os.environ.get("CELULAR_MIC_CERT_DIR")
+    if env_dir:
+        return Path(env_dir)
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            return Path(local_app_data) / "celular-mic" / "certs"
+    return Path.home() / ".local" / "share" / "celular-mic" / "certs"
+
+
 class LocalTlsCertificateProvider:
     """Gera certificado TLS autoassinado local com SAN para o IP da LAN e permissões restritas."""
 
     def __init__(self, cert_dir: Path | None = None, validity_days: int = 30) -> None:
-        self._cert_dir = cert_dir or (Path.home() / ".local" / "share" / "celular-mic" / "certs")
+        self._cert_dir = cert_dir or get_default_cert_dir()
         self._validity_days = validity_days
 
     def ensure_certificate(self, lan_ip: str) -> TlsCertificatePaths:
         self._cert_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self._cert_dir, 0o700)
+        if os.name != "nt":
+            os.chmod(self._cert_dir, 0o700)
 
         cert_path = self._cert_dir / f"cert-{lan_ip}.pem"
         key_path = self._cert_dir / f"key-{lan_ip}.pem"
@@ -97,10 +109,12 @@ class LocalTlsCertificateProvider:
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(key_bytes)
-        os.chmod(key_path, 0o600)
+        if os.name != "nt":
+            os.chmod(key_path, 0o600)
 
         cert_path.write_bytes(cert_bytes)
-        os.chmod(cert_path, 0o644)
+        if os.name != "nt":
+            os.chmod(cert_path, 0o644)
 
         fingerprint = cert.fingerprint(hashes.SHA256()).hex(":").upper()
         return TlsCertificatePaths(

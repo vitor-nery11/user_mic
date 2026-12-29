@@ -15,7 +15,8 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app/backend/src \
-    CELULAR_MIC_LOG_DIR=/app/data/logs
+    CELULAR_MIC_LOG_DIR=/app/data/logs \
+    CELULAR_MIC_CERT_DIR=/app/data/certs
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pulseaudio-utils \
@@ -28,7 +29,11 @@ RUN pip install --no-cache-dir -r /app/backend/requirements.txt
 COPY backend/src /app/backend/src
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 
-RUN mkdir -p /app/data/logs /root/.local/share/celular-mic/certs
+RUN useradd --create-home --uid 1000 appuser \
+    && mkdir -p /app/data/logs /app/data/certs \
+    && chown -R appuser:appuser /app/data
+
+USER appuser
 
 EXPOSE 8443
 

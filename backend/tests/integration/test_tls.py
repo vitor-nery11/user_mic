@@ -6,6 +6,7 @@ import stat
 from pathlib import Path
 
 from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 
 from celular_mic.core.tls import LocalTlsCertificateProvider
 
@@ -19,8 +20,14 @@ def test_tls_certificate_generation_and_permissions(tmp_path: Path) -> None:
     assert cert_file.exists()
     assert key_file.exists()
 
-    key_mode = stat.S_IMODE(os.stat(key_file).st_mode)
-    assert key_mode == 0o600
+    if os.name != "nt":
+        key_mode = stat.S_IMODE(os.stat(key_file).st_mode)
+        assert key_mode == 0o600
+    else:
+        key_bytes = key_file.read_bytes()
+        assert key_bytes.startswith(b"-----BEGIN PRIVATE KEY-----")
+        loaded_key = serialization.load_pem_private_key(key_bytes, password=None)
+        assert loaded_key is not None
 
     cert = x509.load_pem_x509_certificate(cert_file.read_bytes())
     san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value

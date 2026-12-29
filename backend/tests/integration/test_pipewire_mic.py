@@ -115,3 +115,31 @@ async def test_pipewire_mic_rolls_back_if_remap_source_fails() -> None:
 
     assert mic.is_started is False
     assert ("pactl", "unload-module", "201") in calls
+
+
+async def test_pipewire_read_speaker_pcm_aligns_buffer_truncation() -> None:
+    class BufferedStdout:
+        def __init__(self, initial: bytes) -> None:
+            self._buffer = bytearray(initial)
+
+        async def readexactly(self, n: int) -> bytes:
+            data = bytes(self._buffer[:n])
+            del self._buffer[:n]
+            return data
+
+    # 11 bytes (> 4 * 2 = 8): excess = 7, alinhado a frame_bytes=4 -> remove 4, sobra 7 bytes (alinhamento preservado)
+    raw = bytearray(b"ABCDEFGHIJK")
+    recorder_proc = FakeProc(returncode=None)
+    recorder_proc.stdout = BufferedStdout(bytes(raw))
+
+    async def fake_exec(*args, **kwargs):
+        if args[0] == "pw-record":
+            return recorder_proc
+        return FakeProc(returncode=None if args[0] == "pw-cat" else 0)
+
+    mic = PipeWireAudioRepository(channels=2, subprocess_exec=fake_exec)
+    await mic.start()
+    data = await mic.read_speaker_pcm(4)
+    # Começou em índice 4 ("E"), preservando alinhamento de 4 bytes
+    assert data == b"EFGH"
+    await mic.stop()

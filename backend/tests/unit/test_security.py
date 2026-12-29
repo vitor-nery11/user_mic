@@ -88,3 +88,19 @@ def test_origin_and_loopback_validators() -> None:
 
     assert is_loopback_origin("https://127.0.0.1:8443", port=8443) is True
     assert is_loopback_origin("https://evil.com", port=8443) is False
+
+
+def test_rate_limiter_cleans_expired_and_enforces_max_keys() -> None:
+    clock = FakeClock()
+    limiter = RateLimiter(max_attempts=3, window_seconds=10.0, block_seconds=20.0, max_keys=3, clock=clock)
+
+    limiter.record_failure("10.0.0.1")
+    limiter.record_failure("10.0.0.2")
+    limiter.record_failure("10.0.0.3")
+    limiter.record_failure("10.0.0.4")
+    assert len(limiter._failures) <= 3
+    assert "10.0.0.1" not in limiter._failures
+
+    clock.advance(15.0)
+    assert limiter.is_blocked("10.0.0.4") is False
+    assert len(limiter._failures) == 0

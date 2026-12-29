@@ -56,32 +56,98 @@ export function MobileMic() {
   const streamRef = useRef<MediaStream | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const tokenRef = useRef<string | null>(null);
+  const speakerMutedRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  function extractToken(): string | null {
+    if (tokenRef.current) {
+      return tokenRef.current;
+    }
+    let found: string | null = null;
+    const rawHash = window.location.hash.startsWith("#")
+      ? window.location.hash.slice(1)
+      : window.location.hash;
+    if (rawHash) {
+      found = new URLSearchParams(rawHash).get("token");
+    }
+    if (!found && window.location.search) {
+      found = new URLSearchParams(window.location.search).get("token");
+    }
+    if (found) {
+      tokenRef.current = found;
+      // Remove o token da barra de endereço / histórico após guardar em memória.
+      if (window.location.hash || window.location.search) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+    }
+    return found;
+  }
 
   async function requestWakeLock() {
     if (!("wakeLock" in navigator) || wakeLockRef.current) return;
     try {
       const sentinel = await navigator.wakeLock.request("screen");
       wakeLockRef.current = sentinel;
-      setWakeLockActive(true);
+      if (mountedRef.current) setWakeLockActive(true);
       sentinel.addEventListener("release", () => {
         if (wakeLockRef.current === sentinel) {
           wakeLockRef.current = null;
-          setWakeLockActive(false);
+          if (mountedRef.current) setWakeLockActive(false);
         }
       });
     } catch {
-      setWakeLockActive(false);
+      if (mountedRef.current) setWakeLockActive(false);
     }
   }
 
-  function releaseWakeLock() {
+  function releaseWakeLock(updateState = true) {
     const sentinel = wakeLockRef.current;
     wakeLockRef.current = null;
-    setWakeLockActive(false);
+    if (updateState && mountedRef.current) {
+      setWakeLockActive(false);
+    }
     if (sentinel) {
       sentinel.release().catch(() => {});
     }
   }
+
+  function teardownMedia(sendDisconnect: boolean) {
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (ws) {
+      if (sendDisconnect && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "disconnect" }));
+        } catch {
+          // ignora erro ao enviar disconnect no fechamento
+        }
+      }
+      ws.close();
+    }
+
+    pcRef.current?.close();
+    pcRef.current = null;
+
+    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current = null;
+
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.srcObject = null;
+      remoteAudioRef.current.muted = false;
+    }
+    speakerMutedRef.current = false;
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    extractToken();
+    return () => {
+      mountedRef.current = false;
+      releaseWakeLock(false);
+      teardownMedia(true);
+    };
+  }, []);
 
   useEffect(() => {
     function handleVisibilityChange() {
@@ -98,39 +164,19 @@ export function MobileMic() {
     };
   }, [state]);
 
-  useEffect(() => {
-    return () => {
-      releaseWakeLock();
-    };
-  }, []);
+  function cleanup(nextState: ConnectionState, nextMessage: string, sendDisconnect = true) {
+    releaseWakeLock(true);
+    teardownMedia(sendDisconnect);
 
-  function cleanup(nextState: ConnectionState, nextMessage: string) {
-    releaseWakeLock();
-    const ws = wsRef.current;
-    wsRef.current = null;
-    if (ws) {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "disconnect" }));
-      }
-      ws.close();
+    if (mountedRef.current) {
+      setSpeakerMuted(false);
+      setState(nextState);
+      setMessage(nextMessage);
     }
-
-    pcRef.current?.close();
-    pcRef.current = null;
-
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-
-    if (remoteAudioRef.current) {
-      remoteAudioRef.current.srcObject = null;
-    }
-
-    setState(nextState);
-    setMessage(nextMessage);
   }
 
   async function connect() {
-    const token = new URLSearchParams(window.location.search).get("token");
+    const token = extractToken();
     if (!token) {
       setState("error");
       setMessage("Token ausente na URL");
@@ -162,7 +208,7 @@ export function MobileMic() {
       }
 
       setMessage("Conectando ao PC via WebRTC...");
-      const ws = new WebSocket(`wss://${window.location.host}/ws?token=${encodeURIComponent(token)}`);
+      const ws = new WebSocket(`wss://${window.location.host}/ws`);
       wsRef.current = ws;
 
       const pc = new RTCPeerConnection({ iceServers: [] });
@@ -172,6 +218,7 @@ export function MobileMic() {
         if (!receiveAudio || !remoteAudioRef.current) return;
         const [remoteStream] = event.streams;
         remoteAudioRef.current.srcObject = remoteStream ?? new MediaStream([event.track]);
+        remoteAudioRef.current.muted = speakerMutedRef.current;
         remoteAudioRef.current.play().catch(() => {});
       };
 
@@ -185,7 +232,11 @@ export function MobileMic() {
 
       pc.onicecandidate = (event) => {
         if (event.candidate && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "ice", candidate: event.candidate.toJSON() }));
+          try {
+            ws.send(JSON.stringify({ type: "ice", candidate: event.candidate.toJSON() }));
+          } catch {
+            // ignora erro transitório ao enviar candidato ICE
+          }
         }
       };
 
@@ -196,51 +247,78 @@ export function MobileMic() {
       };
 
       ws.onopen = async () => {
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        ws.send(
-          JSON.stringify({
-            type: "offer",
-            sdp: pc.localDescription?.sdp,
-            sdpType: pc.localDescription?.type,
-          })
-        );
+        try {
+          ws.send(JSON.stringify({ type: "auth", token }));
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: "offer",
+                sdp: pc.localDescription?.sdp,
+                sdpType: pc.localDescription?.type,
+              })
+            );
+          }
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          cleanup("error", `Erro na negociação WebRTC: ${errMsg}`, false);
+        }
       };
 
       ws.onmessage = async (event) => {
-        const data = JSON.parse(event.data);
-        if (data.type === "answer") {
-          await pc.setRemoteDescription({ type: data.sdpType, sdp: data.sdp });
-          void requestWakeLock();
-          setState("connected");
-          setMessage(
-            sendMic && receiveAudio
-              ? "Microfone + Som do PC ativos"
-              : sendMic
-              ? "Transmitindo microfone para o PC"
-              : "Reproduzindo som do PC"
-          );
-        } else if (data.type === "status") {
-          if (data.status === "muted") {
-            setState("muted");
-            setMessage("Microfone mutado");
-          } else if (data.status === "connected") {
-            setState("connected");
-            setMessage("Conectado ao PC");
+        try {
+          const data = JSON.parse(event.data);
+          if (data.type === "answer") {
+            await pc.setRemoteDescription({ type: data.sdpType, sdp: data.sdp });
+            void requestWakeLock();
+            if (mountedRef.current) {
+              setState("connected");
+              setMessage(
+                sendMic && receiveAudio
+                  ? "Microfone + Som do PC ativos"
+                  : sendMic
+                  ? "Transmitindo microfone para o PC"
+                  : "Reproduzindo som do PC"
+              );
+            }
+          } else if (data.type === "status") {
+            const isMuted = data.status === "muted";
+            const currentStream = streamRef.current;
+            if (currentStream) {
+              for (const track of currentStream.getAudioTracks()) {
+                track.enabled = !isMuted;
+              }
+            }
+            if (mountedRef.current) {
+              if (isMuted) {
+                setState("muted");
+                setMessage("Microfone mutado");
+              } else if (data.status === "connected") {
+                setState("connected");
+                setMessage("Conectado ao PC");
+              }
+            }
+          } else if (data.type === "error") {
+            if (mountedRef.current) {
+              setState("error");
+              setMessage(data.message || "Erro na sessão");
+            }
           }
-        } else if (data.type === "error") {
-          setState("error");
-          setMessage(data.message || "Erro na sessão");
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          cleanup("error", `Erro ao processar mensagem do servidor: ${errMsg}`, false);
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event: CloseEvent) => {
         if (wsRef.current !== null) {
-          cleanup("idle", "Desconectado");
+          const reason = event?.reason ? event.reason : "Desconectado";
+          cleanup(event?.code === 1008 ? "error" : "idle", reason, false);
         }
       };
 
-      ws.onerror = () => cleanup("error", "Erro de conexão WebSocket");
+      ws.onerror = () => cleanup("error", "Erro de conexão WebSocket", false);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
       cleanup("error", `Erro ao conectar: ${errMsg}`);
@@ -261,6 +339,7 @@ export function MobileMic() {
 
   function toggleSpeakerMute() {
     const next = !speakerMuted;
+    speakerMutedRef.current = next;
     setSpeakerMuted(next);
     if (remoteAudioRef.current) {
       remoteAudioRef.current.muted = next;

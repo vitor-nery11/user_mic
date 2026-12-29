@@ -99,16 +99,25 @@ class WebRtcAudioReceiver:
     def _tune_receiver_jitter_buffer(self) -> None:
         """Reduz o prefetch padrão do jitter buffer do aiortc para uso em LAN (menor latência)."""
         try:
+            found_audio = False
             for transceiver in self._pc.getTransceivers():
                 receiver = getattr(transceiver, "receiver", None)
                 if receiver is None or getattr(getattr(receiver, "track", None), "kind", None) != "audio":
                     continue
+                found_audio = True
                 jb = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
-                if jb is not None and hasattr(jb, "_keep") and jb._keep > 1:
+                if jb is None or not hasattr(jb, "_keep"):
+                    logger.warning(
+                        "Atributo interno do jitter buffer do aiortc não encontrado; ajuste de latência ignorado."
+                    )
+                    continue
+                if jb._keep > 1:
                     jb._keep = 1
                     logger.info("Jitter buffer de áudio ajustado para baixa latência (keep=1).")
+            if not found_audio:
+                logger.warning("Nenhum receiver de áudio encontrado para ajustar o jitter buffer.")
         except Exception as exc:
-            logger.debug("Não foi possível ajustar jitter buffer: %s", exc)
+            logger.warning("Não foi possível ajustar jitter buffer: %s", exc)
 
     def _drain_stale_frames(self, track, current_frame, max_backlog: int = 1):
         """Descarta frames antigos acumulados na fila interna do aiortc (anti-drift)."""
@@ -177,7 +186,7 @@ class WebRtcAudioReceiver:
 
     async def add_ice_candidate(self, candidate: dict) -> None:
         cand_str = candidate.get("candidate")
-        if not cand_str:
+        if not cand_str or not isinstance(cand_str, str):
             return
         sdp_mid = candidate.get("sdpMid")
         sdp_mline_index = candidate.get("sdpMLineIndex")
@@ -186,15 +195,29 @@ class WebRtcAudioReceiver:
         if len(parts) < 8:
             return
 
+        try:
+            component = int(parts[1])
+            priority = int(parts[3])
+            port = int(parts[5])
+        except (ValueError, TypeError):
+            logger.warning("Candidato ICE malformado ignorado: %s", cand_str[:120])
+            return
+
+        if sdp_mline_index is not None and not isinstance(sdp_mline_index, int):
+            try:
+                sdp_mline_index = int(sdp_mline_index)
+            except (ValueError, TypeError):
+                sdp_mline_index = None
+
         ice = RTCIceCandidate(
             foundation=parts[0],
-            component=int(parts[1]),
+            component=component,
             protocol=parts[2],
-            priority=int(parts[3]),
+            priority=priority,
             ip=parts[4],
-            port=int(parts[5]),
+            port=port,
             type=parts[7],
-            sdpMid=sdp_mid,
+            sdpMid=sdp_mid if isinstance(sdp_mid, str) else None,
             sdpMLineIndex=sdp_mline_index,
         )
         await self._pc.addIceCandidate(ice)

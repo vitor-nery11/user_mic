@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import uuid
 from typing import Any, Awaitable, Callable
@@ -74,10 +75,48 @@ class MicService:
         await self.disconnect_client()
         await self._audio_repo.stop()
 
-    def authorize_http(self, remote_ip: str, host_header: str | None, token: str | None) -> AuthResult:
+    def authorize_http_host(self, host_header: str | None) -> AuthResult:
         if not self._origin_validator.is_allowed_host(host_header):
             return AuthResult(allowed=False, reason="Host inválido", status_code=403)
+        return AuthResult(allowed=True, reason="OK", status_code=200)
 
+    def authorize_http(self, remote_ip: str, host_header: str | None, token: str | None) -> AuthResult:
+        host_check = self.authorize_http_host(host_header)
+        if not host_check.allowed:
+            return host_check
+
+        if self._rate_limiter.is_blocked(remote_ip):
+            return AuthResult(allowed=False, reason="Muitas tentativas inválidas. Tente mais tarde.", status_code=429)
+
+        if not self._token_service.verify(token):
+            self._rate_limiter.record_failure(remote_ip)
+            return AuthResult(allowed=False, reason="Token inválido ou ausente", status_code=401)
+
+        self._rate_limiter.reset(remote_ip)
+        return AuthResult(allowed=True, reason="OK", status_code=200)
+
+    def authorize_websocket_connection(
+        self,
+        remote_ip: str,
+        host_header: str | None,
+        origin_header: str | None,
+    ) -> AuthResult:
+        host_check = self.authorize_http_host(host_header)
+        if not host_check.allowed:
+            return host_check
+
+        if self._rate_limiter.is_blocked(remote_ip):
+            return AuthResult(allowed=False, reason="Muitas tentativas inválidas. Tente mais tarde.", status_code=429)
+
+        if not self._origin_validator.is_allowed_origin(origin_header):
+            return AuthResult(allowed=False, reason="Origin não permitido", status_code=403)
+
+        if self._session_repo.active_client is not None:
+            return AuthResult(allowed=False, reason="Já existe um dispositivo conectado", status_code=409)
+
+        return AuthResult(allowed=True, reason="OK", status_code=200)
+
+    def verify_ws_auth_token(self, remote_ip: str, token: str | None) -> AuthResult:
         if self._rate_limiter.is_blocked(remote_ip):
             return AuthResult(allowed=False, reason="Muitas tentativas inválidas. Tente mais tarde.", status_code=429)
 
@@ -141,10 +180,27 @@ class MicService:
             noiseReduction=self._session_repo.noise_reduction,
             micLevel=round(self._session_repo.mic_level, 3),
             speakerLevel=round(self._session_repo.speaker_level, 3),
-            mobileUrl=f"https://{lan_ip}:{port}/?token={self._token_service.token}",
+            inputDeviceName=getattr(self._audio_repo, "input_device_name", "Celular_Mic"),
+            outputDeviceName=getattr(self._audio_repo, "output_device_name", "Celular_Speaker"),
+            mobileUrl=f"https://{lan_ip}:{port}/#token={self._token_service.token}",
             tlsFingerprint=tls_fingerprint,
             client=client_snapshot,
         )
+
+    def attach_mobile_ws(
+        self,
+        client_id: str,
+        send_json: Callable[[dict[str, Any]], Awaitable[None]],
+        close_ws: Callable[[int, str], Awaitable[None]],
+    ) -> None:
+        if self._session_repo.active_client is not None and self._session_repo.active_client.client_id == client_id:
+            self._session_repo.active_ws_send = send_json
+            self._session_repo.active_ws_close = close_ws
+
+    def detach_mobile_ws(self, client_id: str) -> None:
+        if self._session_repo.active_client is not None and self._session_repo.active_client.client_id == client_id:
+            self._session_repo.active_ws_send = None
+            self._session_repo.active_ws_close = None
 
     async def register_client(self, remote_ip: str, user_agent: str) -> ClientInfo | None:
         async with self._session_repo.lock:
@@ -225,13 +281,18 @@ class MicService:
         return status
 
     async def set_muted_by_pc(self, muted: bool) -> SessionStatus:
+        ws_send: Callable[[dict[str, Any]], Awaitable[None]] | None = None
         async with self._session_repo.lock:
             self._session_repo.muted = bool(muted)
             if self._session_repo.muted:
                 self._session_repo.mic_level = 0.0
             if self._session_repo.active_client is not None:
                 self._session_repo.status = SessionStatus.MUTED if self._session_repo.muted else SessionStatus.CONNECTED
+                ws_send = self._session_repo.active_ws_send
             status = self._session_repo.status
+        if ws_send is not None:
+            with contextlib.suppress(Exception):
+                await ws_send({"type": "status", "status": status.value})
         await self._session_repo.notify_listeners()
         return status
 
@@ -253,15 +314,22 @@ class MicService:
         await self._session_repo.notify_listeners()
         return noise_reduction
 
-    async def disconnect_client(self, client_id: str | None = None) -> None:
+    async def disconnect_client(
+        self,
+        client_id: str | None = None,
+        reason: str = "Desconectado pelo painel do PC",
+    ) -> None:
         async with self._session_repo.lock:
             active = self._session_repo.active_client
             if client_id is not None and (active is None or active.client_id != client_id):
                 return
             peer = self._session_repo.active_peer
             client = self._session_repo.active_client
+            ws_close = self._session_repo.active_ws_close
             self._session_repo.active_peer = None
             self._session_repo.active_client = None
+            self._session_repo.active_ws_send = None
+            self._session_repo.active_ws_close = None
             self._session_repo.muted = False
             self._session_repo.mic_level = 0.0
             self._session_repo.speaker_level = 0.0
@@ -269,12 +337,15 @@ class MicService:
 
         if peer is not None:
             await peer.close()
+        if ws_close is not None and client_id is None:
+            with contextlib.suppress(Exception):
+                await ws_close(1000, reason)
         if client is not None:
             logger.info("Cliente desconectado: %s (%s)", client.client_id, client.remote_ip)
         await self._session_repo.notify_listeners()
 
     async def rotate_token_and_disconnect(self) -> str:
-        await self.disconnect_client()
+        await self.disconnect_client(reason="Token revogado pelo painel do PC")
         new_token = self._token_service.rotate()
         await self._session_repo.notify_listeners()
         return new_token

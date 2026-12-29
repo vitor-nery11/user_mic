@@ -16,7 +16,7 @@ if not exist ".venv" (
   .venv\Scripts\pip install -r requirements.txt
 )
 
-start "" "https://127.0.0.1:8443/pc"
+start /b powershell -NoProfile -ExecutionPolicy Bypass -Command "$port = 8443; for ($i = 0; $i -lt 40; $i++) { try { $c = New-Object System.Net.Sockets.TcpClient; $ar = $c.BeginConnect('127.0.0.1', $port, $null, $null); if ($ar.AsyncWaitHandle.WaitOne(250)) { $c.EndConnect($ar); $c.Close(); Start-Process ('https://127.0.0.1:' + $port + '/pc'); break }; $c.Close() } catch {}; Start-Sleep -Milliseconds 250 }"
 set PYTHONPATH=src
 .venv\Scripts\python -u -m celular_mic.main %*
 popd

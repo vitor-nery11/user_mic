@@ -23,13 +23,15 @@ describe("Celular Mic Frontend (React + TypeScript)", () => {
     vi.stubGlobal("WebSocket", MockWebSocket);
   });
 
-  it("renderiza a interface do celular em /", () => {
-    window.history.pushState({}, "", "/?token=abc123");
+  it("renderiza a interface do celular em / com fragmento #token= e limpa a barra de endereço", () => {
+    window.history.pushState({}, "", "/#token=abc123");
     render(<App />);
     expect(screen.getByRole("heading", { name: /Celular Mic/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Conectar$/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Mutar Mic/i })).toBeDisabled();
     expect(screen.getByText(/Ouvir som do PC no celular/i)).toBeInTheDocument();
+    expect(window.location.hash).toBe("");
+    expect(window.location.search).toBe("");
   });
 
   it("mostra erro no celular quando token estiver ausente na URL", async () => {
@@ -39,7 +41,7 @@ describe("Celular Mic Frontend (React + TypeScript)", () => {
     expect(await screen.findByText(/Token ausente na URL/i)).toBeInTheDocument();
   });
 
-  it("renderiza o painel do PC em /pc e carrega status, QR Code e logs", async () => {
+  it("renderiza o painel do PC em /pc e carrega status, dispositivos reais, QR Code e logs", async () => {
     window.history.pushState({}, "", "/pc");
     vi.stubGlobal(
       "fetch",
@@ -58,7 +60,9 @@ describe("Celular Mic Frontend (React + TypeScript)", () => {
           json: async () => ({
             status: "waiting",
             muted: false,
-            mobileUrl: "https://192.168.10.16:8443/?token=test-tok",
+            inputDeviceName: "CABLE Input (VB-Audio)",
+            outputDeviceName: "LED MONITOR [Loopback]",
+            mobileUrl: "https://192.168.10.16:8443/#token=test-tok",
             tlsFingerprint: "AA:BB:CC",
             client: null,
           }),
@@ -71,6 +75,8 @@ describe("Celular Mic Frontend (React + TypeScript)", () => {
 
     await waitFor(() => {
       expect(screen.getByText(/Aguardando celular conectar/i)).toBeInTheDocument();
+      expect(screen.getByText(/CABLE Input \(VB-Audio\)/i)).toBeInTheDocument();
+      expect(screen.getByText(/LED MONITOR \[Loopback\]/i)).toBeInTheDocument();
       expect(screen.getByText(/AA:BB:CC/i)).toBeInTheDocument();
       expect(screen.getByText(/Servidor iniciado/i)).toBeInTheDocument();
       expect(screen.getByAltText(/QR Code para conectar celular/i)).toHaveAttribute(

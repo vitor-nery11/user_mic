@@ -24,7 +24,12 @@ class FakeAudioRepo:
 
 
 class FakePeer:
+    def __init__(self, fail_offer: bool = False) -> None:
+        self._fail_offer = fail_offer
+
     async def handle_offer(self, sdp: str, sdp_type: str) -> tuple[str, str]:
+        if self._fail_offer:
+            raise RuntimeError("SDP inválido no peer")
         return "v=0\r\nanswer-sdp", "answer"
 
     async def add_ice_candidate(self, candidate: dict) -> None:
@@ -34,7 +39,7 @@ class FakePeer:
         pass
 
 
-def _build_app(tmp_path: Path):
+def _build_app(tmp_path: Path, fail_offer: bool = False):
     html_file = tmp_path / "index.html"
     html_file.write_text("<html><body>Celular Mic</body></html>", encoding="utf-8")
 
@@ -45,7 +50,7 @@ def _build_app(tmp_path: Path):
         origin_validator=OriginValidator(allowed_hosts={"127.0.0.1", "localhost"}, port=8443),
         session_repo=SessionRepository(),
         audio_repo=FakeAudioRepo(),
-        peer_factory=lambda on_pcm, on_disconnect, read_speaker_pcm: FakePeer(),
+        peer_factory=lambda on_pcm, on_disconnect, read_speaker_pcm: FakePeer(fail_offer=fail_offer),
     )
     app = create_app(
         mic_service=mic_service,
@@ -55,46 +60,69 @@ def _build_app(tmp_path: Path):
         tls_fingerprint="AA:BB:CC",
         manage_lifespan=False,
     )
-    return app, token_svc
+    return app, token_svc, mic_service
 
 
 def test_http_auth_and_security_headers(tmp_path: Path) -> None:
-    app, _ = _build_app(tmp_path)
+    app, _, _ = _build_app(tmp_path)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
-        resp = client.get("/", headers={"Host": "127.0.0.1:8443"})
-        assert resp.status_code == 401
-        assert resp.headers.get("X-Frame-Options") == "DENY"
-        assert resp.headers.get("X-Content-Type-Options") == "nosniff"
-        assert "default-src 'self'" in resp.headers.get("Content-Security-Policy", "")
-
-        resp_bad_host = client.get("/?token=valid-token", headers={"Host": "evil.com:8443"})
+        resp_bad_host = client.get("/", headers={"Host": "evil.com:8443"})
         assert resp_bad_host.status_code == 403
 
-        resp_ok = client.get("/?token=valid-token", headers={"Host": "127.0.0.1:8443"})
+        resp_ok = client.get("/", headers={"Host": "127.0.0.1:8443"})
         assert resp_ok.status_code == 200
         assert "Celular Mic" in resp_ok.text
+        assert resp_ok.headers.get("X-Frame-Options") == "DENY"
+        assert resp_ok.headers.get("X-Content-Type-Options") == "nosniff"
+        csp = resp_ok.headers.get("Content-Security-Policy", "")
+        assert "default-src 'self'" in csp
+        assert "script-src 'self';" in csp
 
 
 def test_websocket_origin_signaling_and_single_client_lock(tmp_path: Path) -> None:
-    app, _ = _build_app(tmp_path)
+    app, _, _ = _build_app(tmp_path)
     with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        # Sem Origin -> rejeitado
         with pytest.raises(WebSocketDisconnect):
-            with client.websocket_connect("/ws?token=valid-token", headers={"Host": "127.0.0.1:8443"}):
+            with client.websocket_connect("/ws", headers={"Host": "127.0.0.1:8443"}):
                 pass
 
+        # Primeiro frame diferente de auth -> fechado com 1008
         with client.websocket_connect(
-            "/ws?token=valid-token",
+            "/ws",
+            headers={"Host": "127.0.0.1:8443", "Origin": "https://127.0.0.1:8443"},
+        ) as ws_bad:
+            ws_bad.send_json({"type": "offer", "sdp": "v=0", "sdpType": "offer"})
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws_bad.receive_json()
+            assert exc_info.value.code == 1008
+
+        # Token inválido no auth -> fechado com 1008
+        with client.websocket_connect(
+            "/ws",
+            headers={"Host": "127.0.0.1:8443", "Origin": "https://127.0.0.1:8443"},
+        ) as ws_wrong:
+            ws_wrong.send_json({"type": "auth", "token": "wrong"})
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws_wrong.receive_json()
+            assert exc_info.value.code == 1008
+
+        # Fluxo válido via primeiro frame auth
+        with client.websocket_connect(
+            "/ws",
             headers={"Host": "127.0.0.1:8443", "Origin": "https://127.0.0.1:8443"},
         ) as ws:
+            ws.send_json({"type": "auth", "token": "valid-token"})
+            ws.send_json({"type": "offer", "sdp": "v=0\r\noffer", "sdpType": "offer"})
+            assert ws.receive_json() == {"type": "answer", "sdp": "v=0\r\nanswer-sdp", "sdpType": "answer"}
+
+            # Segundo cliente simultâneo -> rejeitado (trava de cliente único)
             with pytest.raises(WebSocketDisconnect):
                 with client.websocket_connect(
-                    "/ws?token=valid-token",
+                    "/ws",
                     headers={"Host": "127.0.0.1:8443", "Origin": "https://127.0.0.1:8443"},
                 ):
                     pass
-
-            ws.send_json({"type": "offer", "sdp": "v=0\r\noffer", "sdpType": "offer"})
-            assert ws.receive_json() == {"type": "answer", "sdp": "v=0\r\nanswer-sdp", "sdpType": "answer"}
 
             ws.send_json({"type": "mute", "muted": True})
             assert ws.receive_json() == {"type": "status", "status": "muted"}
@@ -103,8 +131,23 @@ def test_websocket_origin_signaling_and_single_client_lock(tmp_path: Path) -> No
             assert ws.receive_json()["type"] == "error"
 
 
+def test_websocket_offer_error_does_not_drop_session(tmp_path: Path) -> None:
+    app, _, _ = _build_app(tmp_path, fail_offer=True)
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect(
+            "/ws",
+            headers={"Host": "127.0.0.1:8443", "Origin": "https://127.0.0.1:8443"},
+        ) as ws:
+            ws.send_json({"type": "auth", "token": "valid-token"})
+            ws.send_json({"type": "offer", "sdp": "v=0\r\noffer", "sdpType": "offer"})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+            ws.send_json({"type": "mute", "muted": True})
+            assert ws.receive_json() == {"type": "status", "status": "muted"}
+
+
 def test_pc_dashboard_loopback_security_and_controls(tmp_path: Path) -> None:
-    app, token_svc = _build_app(tmp_path)
+    app, token_svc, _ = _build_app(tmp_path)
 
     # Cliente remoto na LAN tentando acessar painel PC -> 403
     with TestClient(app, client=("192.168.10.99", 50000)) as lan_client:
@@ -126,7 +169,8 @@ def test_pc_dashboard_loopback_security_and_controls(tmp_path: Path) -> None:
         data = status_resp.json()
         assert data["status"] == "waiting"
         assert data["tlsFingerprint"] == "AA:BB:CC"
-        assert "valid-token" in data["mobileUrl"]
+        assert "#token=valid-token" in data["mobileUrl"]
+        assert "?token=" not in data["mobileUrl"]
 
         csrf_resp = local_client.post(
             "/api/pc/mute",
@@ -149,5 +193,5 @@ def test_pc_dashboard_loopback_security_and_controls(tmp_path: Path) -> None:
         )
         assert rot_resp.status_code == 200
         rotated = rot_resp.json()
-        assert token_svc.token in rotated["mobileUrl"]
+        assert f"#token={token_svc.token}" in rotated["mobileUrl"]
         assert "valid-token" not in rotated["mobileUrl"]
